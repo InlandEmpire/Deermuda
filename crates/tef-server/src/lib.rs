@@ -14,3 +14,4 @@ pub mod run;
 pub mod server;
 pub mod accounts;
 pub mod console;
+pub mod author;

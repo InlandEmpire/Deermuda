@@ -129,6 +129,21 @@ pub async fn run(cfg: Config) -> Result<(), String> {
             let world = world_vars(&vars);
             let n = world.len();
             server.q3d.set_world_vars(world);
+            server.q3d.set_player_vars(
+                vars.iter().filter(|v| v.table == "PlayerData").map(|v| ((v.column.clone(), v.row), v.guid)).collect(),
+            );
+            // The server's author persona: the last announced slot (clients loop over 1..PlayerCount; the Author
+            // Data table has 121 rows). No player is given this slot.
+            let author_rows = vars.iter().filter(|v| v.table == "Author Data" && v.column == "Author Power Request val").count();
+            let row = (cfg.q3d.slots.min(crate::q3d_server::MAX_SLOTS) as usize).min(author_rows).saturating_sub(1);
+            if row >= 2 {
+                server.q3d.reserve_slot(row);
+                server.q3d.reserve_slot(row - 1);
+                let a = crate::author::Authoring::new(row, row - 1);
+                a.activate(&mut server.q3d);
+                server.author = Some(a);
+                info!("author powers: the server acts as author through slot {row} (reserved; `power` in the console)");
+            }
             if let Some(db) = &accounts {
                 let saved = db.lock().unwrap().world_load().unwrap_or_default();
                 let mut restored = 0;
@@ -186,6 +201,12 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                     crate::console::Outcome::Reply(r) => {
                         if !r.is_empty() {
                             println!("{r}");
+                        }
+                        // keep a record in the log file (account passwords redacted; long replies only for `power`)
+                        let shown = crate::console::loggable(&line);
+                        if !shown.is_empty() {
+                            let reply = if shown.starts_with("power") { r.clone() } else { r.lines().next().unwrap_or("").to_string() };
+                            info!(target: "console", "> {shown}\n{reply}");
                         }
                         server.flush(Instant::now(), &mut out);
                         persist_world(&mut server, accounts.as_deref());

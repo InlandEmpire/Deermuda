@@ -76,6 +76,10 @@ struct Player {
     account: Option<String>,
     /// Symbol published after a web login.
     symbol: Option<String>,
+    /// Items this player registered (RequestItemId): the only ones whose values its client can apply.
+    registered: std::collections::HashSet<u16>,
+    /// Its first real deer position has been seen (its spawn point).
+    spawn_seen: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -206,10 +210,34 @@ fn client_based_login(v: &[u8]) -> Option<Vec<u8>> {
     (!rest.is_empty()).then(|| rest.to_vec())
 }
 
+/// Translation (x, y, z) of a 4x4 f32 matrix (row-major, translation in the last row).
+pub fn translation(m: &[u8]) -> [f32; 3] {
+    let f = |i: usize| m.get(i * 4..i * 4 + 4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).unwrap_or(0.0);
+    [f(12), f(13), f(14)]
+}
+
+/// A deer matrix that is an actual place: 64 bytes, finite, not the origin, not the "never placed" y <= -999.
+fn plausible_position(m: &[u8]) -> bool {
+    if m.len() != 64 {
+        return false;
+    }
+    let t = translation(m);
+    t.iter().all(|v| v.is_finite()) && t[1] > -900.0 && (t[0] != 0.0 || t[2] != 0.0)
+}
+
 pub struct Q3dServer {
     cfg: Q3dConfig,
     login: Option<LoginVars>,
     world: HashMap<Guid, WorldVar>,
+    /// Slots never given to a player (the server's author rows).
+    reserved: Vec<usize>,
+    /// Reserved slots currently shown as active players (the author deer).
+    virtual_active: std::collections::BTreeSet<usize>,
+    player_vars: HashMap<(String, u32), Guid>,
+    /// `Deer matrix` GUID -> slot, to notice where a player first appears.
+    deer_rows: HashMap<Guid, usize>,
+    /// Where the most recently joined player first appeared: (slot, deer matrix).
+    last_spawn: Option<(usize, Vec<u8>)>,
     world_changes: Vec<(Guid, Vec<u8>)>,
     server_dpnid: u32,
     items: Vec<Guid>,
@@ -229,6 +257,11 @@ impl Q3dServer {
             cfg,
             login: None,
             world: HashMap::new(),
+            reserved: Vec::new(),
+            virtual_active: Default::default(),
+            player_vars: HashMap::new(),
+            deer_rows: HashMap::new(),
+            last_spawn: None,
             world_changes: Vec::new(),
             server_dpnid,
             items: Vec::new(),
@@ -276,18 +309,97 @@ impl Q3dServer {
 
     /// Set a world value from the console: stored, persisted, and pushed to every player.
     pub fn set_world(&mut self, guid: Guid, value: Vec<u8>) -> bool {
+        self.push_world(guid, value, true)
+    }
+
+    /// Like `set_world` but not persisted (author-power pulses).
+    pub fn set_world_transient(&mut self, guid: Guid, value: Vec<u8>) -> bool {
+        self.push_world(guid, value, false)
+    }
+
+    fn push_world(&mut self, guid: Guid, value: Vec<u8>, persist: bool) -> bool {
         let Some(var) = self.world.get(&guid).cloned() else { return false };
+        self.set_value(guid, &var.group, value.clone());
+        if persist {
+            self.world_changes.push((guid, value));
+        }
+        true
+    }
+
+    /// Store a value for any variable and push it to every player (who applies it once registered).
+    pub fn set_value(&mut self, guid: Guid, group: &[u8], value: Vec<u8>) -> bool {
         let Some(id) = self.ensure_item(guid) else { return false };
-        let group = self.ensure_group(&var.group);
-        self.item_mut(id).data = value.clone();
+        let group = self.ensure_group(group);
+        self.item_mut(id).data = value;
         for p in self.slots.iter_mut().flatten() {
             let dirty = p.groups.entry(group).or_default();
             if dirty.set.insert(id) {
                 dirty.order.push(id);
             }
         }
-        self.world_changes.push((guid, value));
         true
+    }
+
+    /// Never give this slot to a player (the server's author persona uses its Author Data row).
+    pub fn reserve_slot(&mut self, slot: usize) {
+        if !self.reserved.contains(&slot) {
+            self.reserved.push(slot);
+        }
+    }
+
+    pub fn reserved_slots(&self) -> &[usize] {
+        &self.reserved
+    }
+
+    /// Show (or stop showing) a reserved slot as an active player, so clients load a deer for it and draw it at
+    /// its `Deer matrix` (LoadOtherPlayers.cgr only loads deer for active slots).
+    pub fn set_virtual_player(&mut self, slot: usize, active: bool) {
+        if !self.reserved.contains(&slot) {
+            return;
+        }
+        let changed = if active { self.virtual_active.insert(slot) } else { self.virtual_active.remove(&slot) };
+        if !changed {
+            return;
+        }
+        self.slot_count = self.slot_count.max(slot as u32 + 1);
+        self.send(0, ServerMsg::PlayerState { index: slot as u32, active }, true);
+        if !active {
+            self.send(0, ServerMsg::PlayerLeft(self.slot_count), true);
+        }
+    }
+
+    pub fn is_virtual_player(&self, slot: usize) -> bool {
+        self.virtual_active.contains(&slot)
+    }
+
+    /// PlayerData variables by (column, row), e.g. ("Deer matrix", slot).
+    pub fn set_player_vars(&mut self, vars: HashMap<(String, u32), Guid>) {
+        self.deer_rows = vars.iter().filter(|((c, _), _)| c == "Deer matrix").map(|((_, r), g)| (*g, *r as usize)).collect();
+        self.player_vars = vars;
+    }
+
+    pub fn player_var(&self, column: &str, slot: usize) -> Option<Guid> {
+        self.player_vars.get(&(column.to_string(), slot as u32)).copied()
+    }
+
+    /// Where the most recently joined player first appeared (slot, 64-byte deer matrix).
+    pub fn last_spawn(&self) -> Option<(usize, Vec<u8>)> {
+        self.last_spawn.clone()
+    }
+
+    /// Current value of a PlayerData variable of a slot (e.g. a player's deer matrix).
+    pub fn player_value(&self, column: &str, slot: usize) -> Option<&[u8]> {
+        self.player_vars.get(&(column.to_string(), slot as u32)).and_then(|g| self.value_of(g))
+    }
+
+    /// Slots of the connected players whose clients registered `guid` (and so can receive its value).
+    pub fn registered_by(&self, guid: &Guid) -> Vec<usize> {
+        let Some(id) = self.item_index.get(guid) else { return Vec::new() };
+        self.slots.iter().enumerate().filter(|(_, p)| p.as_ref().is_some_and(|p| p.registered.contains(id))).map(|(i, _)| i).collect()
+    }
+
+    pub fn occupied_slots(&self) -> Vec<usize> {
+        self.slots.iter().enumerate().filter(|(_, p)| p.is_some()).map(|(i, _)| i).collect()
     }
 
     /// World values changed since the last call (to persist).
@@ -387,18 +499,22 @@ impl Q3dServer {
         let slot = match self.slot_of(dpnid) {
             Some(s) => s,
             None => {
-                let p = Player { dpnid, name: name.to_string(), groups: HashMap::new(), large_pending: Vec::new(), account: None, symbol: None };
+                let p = Player { dpnid, name: name.to_string(), groups: HashMap::new(), large_pending: Vec::new(), account: None, symbol: None, registered: Default::default(), spawn_seen: false };
                 // Slot 0 is the server's own (LoadOtherPlayers.cgr only draws players with `A!=0 & A!=B`, and the
                 // world variables live at row "Server ID" 0). Never give it to a client.
                 if self.slots.is_empty() {
                     self.slots.push(None);
                 }
-                match self.slots.iter().skip(1).position(|s| s.is_none()).map(|i| i + 1) {
+                let reserved = self.reserved.clone();
+                match self.slots.iter().enumerate().skip(1).position(|(i, s)| s.is_none() && !reserved.contains(&i)).map(|i| i + 1) {
                     Some(i) => {
                         self.slots[i] = Some(p);
                         i
                     }
                     None => {
+                        while reserved.contains(&self.slots.len()) {
+                            self.slots.push(None);
+                        }
                         self.slots.push(Some(p));
                         self.slots.len() - 1
                     }
@@ -415,7 +531,7 @@ impl Q3dServer {
         // SendPlayerStateUpdates -> SendPlayerStateChange, which always broadcasts (for every slot).
         for i in 0..(self.slot_count as usize).max(self.slots.len()) {
             // slot 0 = the server, always present (the original server reported it active too)
-            let active = i == 0 || self.slots.get(i).is_some_and(|s| s.is_some());
+            let active = i == 0 || self.slots.get(i).is_some_and(|s| s.is_some()) || self.virtual_active.contains(&i);
             self.send(0, ServerMsg::PlayerState { index: i as u32, active }, true);
         }
     }
@@ -469,16 +585,27 @@ impl Q3dServer {
         match msg {
             ClientMsg::RequestItemId { guid } => {
                 // CreateItemGuid
-                if let Some(&id) = self.item_index.get(&guid) {
+                let id = if let Some(&id) = self.item_index.get(&guid) {
                     self.send(from, ServerMsg::ItemId { guid, item: id }, true);
                     self.send_item_state(from, id);
+                    id
                 } else if self.items.len() < u16::MAX as usize {
                     self.items.push(guid);
                     let id = self.items.len() as u16;
                     self.item_index.insert(guid, id);
                     self.send(from, ServerMsg::ItemId { guid, item: id }, true);
+                    id
                 } else {
                     warn!("item table full; ignoring {guid}");
+                    return;
+                };
+                if let Some(slot) = self.slot_of(from) {
+                    if let Some(p) = self.slots[slot].as_mut() {
+                        p.registered.insert(id);
+                    }
+                }
+                if let Some(v) = self.world.get(&guid) {
+                    debug!(slot = self.slot_of(from), var = %v.name, "client registered a world variable");
                 }
             }
             ClientMsg::ItemControl { owner, item, raw } => {
@@ -567,6 +694,20 @@ impl Q3dServer {
             if let Some(guid) = id.checked_sub(1).and_then(|i| self.items.get(i as usize)).copied() {
                 if self.world.contains_key(&guid) {
                     self.world_changes.push((guid, value.clone()));
+                }
+                // a player's first real position after joining = where players spawn (author deer go there)
+                if let Some(&row) = self.deer_rows.get(&guid) {
+                    let from_slot = self.slot_of(from);
+                    if from_slot == Some(row) && plausible_position(&value) {
+                        if let Some(p) = self.slots.get_mut(row).and_then(|p| p.as_mut()) {
+                            if !p.spawn_seen {
+                                p.spawn_seen = true;
+                                let t = translation(&value);
+                                info!(slot = row, x = t[0], y = t[1], z = t[2], "spawn point (where this player appeared)");
+                                self.last_spawn = Some((row, value.clone()));
+                            }
+                        }
+                    }
                 }
             }
             self.item_mut(id).data = value;

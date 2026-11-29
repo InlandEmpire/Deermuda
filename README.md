@@ -1,4 +1,4 @@
-# tef-emulator
+﻿# tef-emulator
 
 A server emulator for **The Endless Forest 3** (v3.41, Tale of Tales, 2012), so the original, unmodified client can
 play online again: on one machine, on a LAN, or (eventually) on a small hosted server.
@@ -10,15 +10,16 @@ play online again: on one machine, on a LAN, or (eventually) on a small hosted s
 > This is an independent, unofficial fan project for preservation and interoperability. It is **not affiliated with
 > or endorsed by Tale of Tales**. It contains no game files or assets; you need your own installed copy of the game.
 
-**Status: 0.1.0, early.** With the real client against this server, it has been verified that:
+**Status: 0.2.0, early.** With the real client against this server, it has been verified that:
 - the client boots (the HTTP bootstrap files are served locally) and connects (DirectPlay 8),
 - you can play as a guest, or log in (local accounts, created on first login by default),
-- two clients on the same PC can see another player move in real time (seeing each other both ways depends on a
-  fix in this version that is still being re-tested),
-- spells are saved to the account.
+- two clients on the same PC see each other and move in real time,
+- spells are saved to the account,
+- author powers from the server console reach every client (rain, snow, clear weather, night and sounds tried so
+  far), and the persistent ones are replayed to players who join later.
 
-Emotes and actions, world events, author powers, LAN play and the Docker image are implemented to varying degrees
-but **not yet verified** in game. See [docs/PROGRESS.md](docs/PROGRESS.md).
+The other author powers, emotes and actions, world events, LAN play and the Docker image are implemented to varying
+degrees but **not yet verified** in game. See [docs/PROGRESS.md](docs/PROGRESS.md).
 
 ## How it works
 The client talks to `tale-of-tales.com` over plain HTTP for a few bootstrap files and its login, then to a game
@@ -28,7 +29,9 @@ relay of shared variables (positions, actions, appearance, ...) identified by GU
 - the Quest3D network server (`DX8_Server`, reimplemented from the game's channel DLL),
 - the web endpoints (`logingetdata.php`, `saveplayerdata.php`) with a SQLite account store,
 - the one piece of game logic the original server ran itself (publishing a player's symbol after login),
-- server-owned world state (persisted and settable from a console).
+- server-owned world state (persisted and settable from a console),
+- author powers (night, weather, music, presents, lightning, news, ...) triggered from the console, with the server
+  acting as an author through a reserved player slot ([docs/POWERS.md](docs/POWERS.md)).
 
 Details, with confidence levels, are in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
@@ -75,5 +78,5 @@ Docker: [docs/DOCKER.md](docs/DOCKER.md) (written, not yet tested).
 The original server is still partly online. This project never contacts it; please don't point tools at it either.
 
 ## License
-GPL-3.0 (see [LICENSE](LICENSE)). The Endless Forest is © Tale of Tales BVBA; its license forbids commercial use of
+GPL-3.0 (see [LICENSE](LICENSE)). The Endless Forest is Â© Tale of Tales BVBA; its license forbids commercial use of
 the application and anything derived from it without their consent.

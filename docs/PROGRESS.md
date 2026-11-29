@@ -62,9 +62,24 @@ Guessed / unknown: see docs/PROTOCOL.md section 5 (login PHP formats, game-level
 - Publishing prep: README (Claude disclaimer), CHANGELOG, version 0.1.0, GPL-3.0 metadata, .gitignore (captures,
   serve/, databases, logs), personal identifiers scrubbed (LAN IP, username path, account names). Nothing committed.
 
+- Re-tested with two clients after the slot-0 fix: **both see each other.** (2026-11-28)
+
+## Session 5 (2026-11-28): author powers
+- Decoded AuthorPowerManager.cgr: 25 powers, per-row Author Data protocol, persistent state CSV (PROTOCOL.md 7).
+- Server acts as an author through a reserved slot; console `power ...`; pulses reset after 4 s; persistent powers
+  update `Author Power State text[0]` (saved). Sim test with the real GUIDs. **Not yet seen in game.**
+- First in-game try: nothing visible. Found and fixed: the state CSV was one field off (field i+1 = state i), night
+  intensity is `FRAC(v)` (`night 1` = no night; default now 0.8), snow is 1 < v <= 2. Rain 1 should have shown, so
+  delivery itself is suspect: added `power status` (per-player registered Author Data cells) and console logging.
+- Second try: powers work but arrived one command late; `power status` showed the client registers the row's data only
+  once it is active. Fix: the server's author row stays active (idle request 1). Moon no longer overwrites the weather.
+- Third try: only the first power after joining showed, and reconnecting showed the state: that was the join-time state
+  CSV replay, not the power. Real cause: Call Selected runs child `trunc(v)+2` (read from its DLL), so request n =
+  power n; tef-server sent n+1 (night ran News, rain ran Explosion). Fixed; idle request is now 0.25.
+
 ## Next
-1. Re-test two clients both ways (slot-0 fix); try emotes/actions/spells between them.
-2. Decode Author Data semantics (AuthorPowerManager.cgr) -> admin console commands for weather/time/music etc.
+1. Try `power` commands in game (which values look right per power); emotes/actions/spells between two clients.
+2. Admin players as authors (e.g. Twin Gods around an admin's deer: `power twingods <slot> as <slot>`).
 3. Ename soul events: decide/implement server behaviour (Message from Server 2/3, souls counters).
 4. Build and run the Docker image.
 5. (done) First real-client run (user: `tools\hosts.ps1 on`, start tef-server `--dump`, start game, Connect, then Log in).

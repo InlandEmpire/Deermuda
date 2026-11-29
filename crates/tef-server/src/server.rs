@@ -1,4 +1,4 @@
-//! Glue: DirectPlay host + Quest3D server, still sans-IO (driven by `datagram` / `tick` with an explicit clock),
+﻿//! Glue: DirectPlay host + Quest3D server, still sans-IO (driven by `datagram` / `tick` with an explicit clock),
 //! so tests can run whole sessions deterministically.
 
 use std::net::SocketAddr;
@@ -11,6 +11,8 @@ use tef_proto::Guid;
 pub struct Server {
     pub host: Host,
     pub q3d: Q3dServer,
+    /// The server's author persona (author powers), once the game's network variables are loaded.
+    pub author: Option<crate::author::Authoring>,
     epoch: Instant,
 }
 
@@ -18,7 +20,7 @@ impl Server {
     pub fn new(host_cfg: HostConfig, q3d_cfg: Q3dConfig, now: Instant, instance_guid: Guid) -> Self {
         let host = Host::new(host_cfg, now, instance_guid);
         let q3d = Q3dServer::new(q3d_cfg, host.server_dpnid());
-        Server { host, q3d, epoch: now }
+        Server { host, q3d, author: None, epoch: now }
     }
 
     fn route(&mut self, now: Instant, events: Vec<Event>, out: &mut Outbox) {
@@ -49,6 +51,9 @@ impl Server {
         let mut events = Vec::new();
         self.host.tick(now, out, &mut events);
         self.route(now, events, out);
+        if let Some(a) = self.author.as_mut() {
+            a.tick(&mut self.q3d, now);
+        }
         let secs = now.duration_since(self.epoch).as_secs_f64();
         let host = &self.host;
         self.q3d.tick(secs, |d| host.send_queue_empty(d));

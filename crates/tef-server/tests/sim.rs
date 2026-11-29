@@ -535,3 +535,93 @@ fn web_login_with_real_game_variables() {
         assert!(got, "{} must see bravo's symbol", s.c(x).name);
     }
 }
+
+/// Author power from the console reaches a client, with the real Author Data GUIDs (skipped without the game).
+#[test]
+fn console_author_power_reaches_clients() {
+    let dir = std::path::Path::new(r"C:\Program Files (x86)\Tale of Tales\The Endless Forest 3");
+    let Ok(vars) = tef_cgr::load_network_vars(dir) else { return };
+    let mut s = Sim::new();
+    s.server.q3d.set_world_vars(tef_server::run::world_vars(&vars));
+    s.server.q3d.set_player_vars(vars.iter().filter(|v| v.table == "PlayerData").map(|v| ((v.column.clone(), v.row), v.guid)).collect());
+    let row = 2usize; // pretend 3 announced slots: the persona takes the last one
+    s.server.q3d.reserve_slot(row);
+    let persona = tef_server::author::Authoring::new(row, 1);
+    persona.activate(&mut s.server.q3d);
+    s.server.author = Some(persona);
+    let a = s.add(2302, "alpha");
+    let b = s.add(2303, "bravo");
+    s.connect(a);
+    s.connect(b);
+    let slots: Vec<u32> = [a, b]
+        .iter()
+        .map(|x| s.c(*x).server_msgs().into_iter().find_map(|m| if let ServerMsg::PlayerNumber { index, .. } = m { Some(index) } else { None }).unwrap())
+        .collect();
+    assert_eq!(slots, vec![1, 3], "slot 0 = server, slot 2 = author persona");
+    let g = |col: &str, r: u32| vars.iter().find(|v| v.table == "Author Data" && v.column == col && v.row == r).unwrap().guid;
+    let (req, val, mx, st) = (g("Author Power Request val", 2), g("Author Power  Data val", 2), g("Author Power Data matrix", 2), g("Author Power State text", 0));
+    let mut m = ClientMsg::GroupIdRequest { name: b"Default\0".to_vec() }.encode();
+    for x in [req, val, mx, st] {
+        m.extend(ClientMsg::RequestItemId { guid: x }.encode());
+    }
+    s.send_app(a, &m);
+    s.run(Duration::from_millis(50), Duration::from_millis(10));
+    let ids: HashMap<Guid, u16> = s.c(a).server_msgs().into_iter().filter_map(|m| if let ServerMsg::ItemId { guid, item } = m { Some((guid, item)) } else { None }).collect();
+    // the persona row is an idle active author from the start (request 0.25 -> "Nothing"), sent on registration
+    let first_req = s.c(a).server_msgs().into_iter().find_map(|m| if let ServerMsg::ItemData { item, data } = m { (item == ids[&req]).then_some(data) } else { None });
+    assert_eq!(first_req, Some(0.25f32.to_le_bytes().to_vec()), "idle author on registration");
+    let now = s.now;
+    // diagnostics: alpha registered the persona row's request/value/matrix, bravo nothing
+    match tef_server::console::live(&mut s.server, None, "power status", now) {
+        tef_server::console::Outcome::Reply(r) => {
+            assert!(r.contains("Author Power Request val[2]") && r.contains("registered by [1]"), "{r}");
+            assert!(r.contains("slot 1 registered Author Power Request val rows: 2"), "{r}");
+            assert!(r.contains("slot 3 registered Author Power Request val rows: none"), "{r}");
+        }
+        _ => panic!(),
+    }
+    match tef_server::console::live(&mut s.server, None, "power night 0.8", now) {
+        tef_server::console::Outcome::Reply(r) => assert!(r.contains("night"), "{r}"),
+        _ => panic!(),
+    }
+    let mut out = Vec::new();
+    s.server.flush(s.now, &mut out);
+    for (to, d) in out {
+        s.wire.push_back((true, to, d));
+    }
+    s.run(Duration::from_millis(50), Duration::from_millis(10));
+    let latest = |s: &Sim, id: u16| -> Option<Vec<u8>> {
+        s.c(a).server_msgs().into_iter().filter_map(|m| if let ServerMsg::GroupData(g) = m { g.entries.into_iter().find(|e| e.0 == id).map(|e| e.1) } else { None }).last()
+    };
+    assert_eq!(latest(&s, ids[&req]), Some(3f32.to_le_bytes().to_vec()), "request = power number");
+    assert_eq!(latest(&s, ids[&val]), Some(0.8f32.to_le_bytes().to_vec()));
+    assert_eq!(latest(&s, ids[&mx]).map(|v| v.len()), Some(64));
+    let state = latest(&s, ids[&st]).unwrap();
+    // night is state 3 = CSV field 4 (the -1 by default)
+    assert!(state.starts_with(b",0,0,0,0.8,0"), "{:?}", String::from_utf8_lossy(&state));
+    // the pulse ends: request back to idle, the row stays active
+    s.run(Duration::from_secs(5), Duration::from_millis(50));
+    assert_eq!(latest(&s, ids[&req]), Some(0.25f32.to_le_bytes().to_vec()));
+    // the moon (rain 3) does not touch the weather state
+    let now = s.now;
+    match tef_server::console::live(&mut s.server, None, "power rain 3", now) {
+        tef_server::console::Outcome::Reply(r) => assert!(!r.contains("saved"), "{r}"),
+        _ => panic!(),
+    }
+    let st_now = s.server.q3d.value_of(&st).unwrap().to_vec();
+    assert!(st_now.starts_with(b",0,0,0,0.8,0,0,0"), "{:?}", String::from_utf8_lossy(&st_now));
+    // later powers keep reaching the client, each with its own request and value
+    for (cmd, request, value) in [("power sound 4", 19f32, 4f32), ("power rain 1", 6.0, 1.0), ("power rain 0", 6.0, 0.0), ("power night 0.2", 3.0, 0.2)] {
+        s.run(Duration::from_secs(5), Duration::from_millis(50));
+        let now = s.now;
+        let _ = tef_server::console::live(&mut s.server, None, cmd, now);
+        let mut out = Vec::new();
+        s.server.flush(s.now, &mut out);
+        for (to, d) in out {
+            s.wire.push_back((true, to, d));
+        }
+        s.run(Duration::from_millis(200), Duration::from_millis(10));
+        assert_eq!(latest(&s, ids[&req]), Some(request.to_le_bytes().to_vec()), "{cmd}: request");
+        assert_eq!(latest(&s, ids[&val]), Some(value.to_le_bytes().to_vec()), "{cmd}: value");
+    }
+}

@@ -167,8 +167,27 @@ The old "Login via Game Server" FSM (login/pass through network variables, reply
 - `Author Data` table (8 columns x 121 rows: Author Power Request/trigger/Data val/matrix/text/buffer/State text):
   the authors' powers (weather, time, music, mood, forest, presents) applied by AuthorPowerManager.cgr on every
   client. The author UI itself (CTRL+SHIFT+A loads AuthorToolsLoader.cgr) references files that are not shipped.
-- tef-server holds all of these as "world variables": persisted in the database, restored on start, settable from
-  the console. Semantics of the Author Data values are not decoded yet.
+- Author powers (AuthorPowerManager.cgr): each client loops over slots 1..PlayerCount (slot 0 skipped) reading that
+  slot's Author Data row. `Author Power Request val` > 0 = active author; when its `Data val` changes (non-zero),
+  its `Data matrix` moves, or its trigger fires, every client runs power `trunc(request)` (Call Selected runs child `trunc(v)+2`: child 0 = selector, child 1 =
+  out-of-range fallback, so request n = power n; 0 = Nothing) (25 powers: 1 rock, 2 ribbon,
+  3 night, 4 news, 5 burst, 6 rain/snow/moon, 7 explosion, 8 forest, 9 grow ring, 10 soul, 11 title, 12 tint,
+  13 shadow, 14 present, 15 lightning, 16 avatar, 17/18 apparitions, 19 sound, 20/22 music, 21 twin gods,
+  23 overlay, 24 god sphere, 25 mood loop). Value use per power: e.g. rock/explosion `FLOOR` = type, `FRAC` =
+  size/strength; night: Time.cgr uses `FRAC(state)` as the night intensity (so whole numbers show nothing, -1 =
+  default); rain: Weather/Rain/Snow.cgr read the state as 0 < v <= 1 rain (amount v), 1 < v <= 2 snow (strength
+  `FRAC`), <= 0 clear, and the power's Call Selected on `ABS(v)` sends 3.x to the moon (sign = on/off); sound: 1 Tarzan,
+  2 tiger, 3 wolf, 4 church bell, 5 ship horn, 6 wind (Sound.cgr); twin gods `FLOOR` / `FRAC*100` = the two authors' slots. Matrix = where it happens; text = news.
+  Persistent powers (night 3, rain 6, forest 8, tint 12, music 20, twin gods 21, mood loop 25) also set the CSV
+  `Author Power State text[0]`, which joining clients replay: field `i+1` = state `i` (field 0 is empty; graph default
+  `,0,0,0,-1,0,...` = night -1; states 0..21 are read). [dis; values unverified in game]
+- A client only applies values of items it registered (type 0), and registers lazily: `Author Power Request val` for
+  every row 1..PlayerCount right away (the loop reads it), a row's data/matrix/text only once its request is > 0 [obs].
+  So tef-server keeps its author row active and idle (request 0.25 -> `Nothing cc`) and pulses the power number for
+  4 s. The moon (rain `trunc|v| = 3`) does not change the weather state. Joining clients also re-read the state CSV
+  for about a minute, whenever its length changes (`Change Trigger` on the text length) [obs]. `power status` shows the registrations per connected player.
+- tef-server holds all of these as "world variables" (persisted, restored, settable from the console) and acts as an
+  author through a reserved slot (the last announced one): `power <name> [value] [at <slot>] [as <slot>]`.
 - Player slots: a client registers the variables of slots `0..PlayerCount` only when it joins, so the server must
   announce the final slot count from the start (the original announced 63; tef-server `[q3d] slots`, default 63).
 
