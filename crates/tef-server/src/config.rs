@@ -1,4 +1,4 @@
-﻿use serde::Deserialize;
+use serde::Deserialize;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -10,6 +10,15 @@ pub struct Config {
     pub q3d: Q3dCfg,
     pub accounts: AccountsCfg,
     pub game: GameCfg,
+    pub author: AuthorCfg,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuthorCfg {
+    /// Where the author deer stand for the twin gods / god sphere: [x, y, z]. None = where the latest joining
+    /// player first appeared.
+    pub spawn: Option<[f32; 3]>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -28,6 +37,8 @@ pub struct AccountsCfg {
 pub struct GameCfg {
     /// Game install, read (never written) for the network variable table in networkValues.cgr.
     pub dir: PathBuf,
+    /// Refuse to start without that table (it is what lets the server check client writes). On for public servers.
+    pub require_tables: bool,
 }
 
 impl Default for AccountsCfg {
@@ -37,7 +48,7 @@ impl Default for AccountsCfg {
 }
 impl Default for GameCfg {
     fn default() -> Self {
-        GameCfg { dir: PathBuf::from(r"C:\Program Files (x86)\Tale of Tales\The Endless Forest 3") }
+        GameCfg { dir: PathBuf::from(r"C:\Program Files (x86)\Tale of Tales\The Endless Forest 3"), require_tables: false }
     }
 }
 
@@ -65,6 +76,8 @@ pub struct UdpCfg {
     pub port: u16,
     /// false: only accept datagrams from this machine's own addresses. true: accept from the LAN too.
     pub allow_lan: bool,
+    /// Game sessions from one IP address at most (players behind one router share an address). 0 = unlimited.
+    pub max_per_ip: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -90,7 +103,7 @@ pub struct Q3dCfg {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { server: ServerCfg::default(), udp: UdpCfg::default(), http: HttpCfg::default(), q3d: Q3dCfg::default(), accounts: AccountsCfg::default(), game: GameCfg::default() }
+        Config { server: ServerCfg::default(), udp: UdpCfg::default(), http: HttpCfg::default(), q3d: Q3dCfg::default(), accounts: AccountsCfg::default(), game: GameCfg::default(), author: AuthorCfg::default() }
     }
 }
 impl Default for ServerCfg {
@@ -100,7 +113,7 @@ impl Default for ServerCfg {
 }
 impl Default for UdpCfg {
     fn default() -> Self {
-        UdpCfg { bind: "0.0.0.0".into(), port: 25857, allow_lan: false }
+        UdpCfg { bind: "0.0.0.0".into(), port: 25857, allow_lan: false, max_per_ip: 8 }
     }
 }
 impl Default for HttpCfg {
@@ -129,7 +142,11 @@ mod tests {
         let c: Config = toml::from_str(include_str!("../../../tef.example.toml")).unwrap();
         assert_eq!(c.udp.port, 25857);
         assert!(!c.udp.allow_lan);
+        assert_eq!(c.author.spawn, None);
+        let s: Config = toml::from_str("[author]\nspawn = [150.0, 0.5, -60]").unwrap();
+        assert_eq!(s.author.spawn, Some([150.0, 0.5, -60.0]));
         let d: Config = toml::from_str(include_str!("../../../docker/tef.docker.toml")).unwrap();
-        assert_eq!((d.http.bind.as_str(), d.udp.allow_lan, d.game.dir.to_str().unwrap()), ("0.0.0.0:8080", true, "/game"));
+        assert_eq!((d.http.bind.as_str(), d.udp.allow_lan, d.game.dir.to_str().unwrap()), ("0.0.0.0:8080", true, "/data/game"));
+        assert!(d.game.require_tables && d.server.log_file.is_empty());
     }
 }

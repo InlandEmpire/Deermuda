@@ -1,4 +1,4 @@
-﻿//! Sockets, console and the event loop.
+//! Sockets, console and the event loop.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket as StdUdp};
@@ -92,6 +92,8 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         None
     };
 
+    // successful web logins, so the game server only publishes symbols a login actually produced
+    let mut login_tokens: Option<Arc<crate::guard::LoginTokens>> = None;
     if cfg.http.enabled {
         let l = TcpListener::bind(&cfg.http.bind).await.map_err(|e| format!("cannot bind HTTP {}: {e}", cfg.http.bind))?;
         info!("HTTP bootstrap on {} serving {}", cfg.http.bind, cfg.http.root.display());
@@ -100,7 +102,10 @@ pub async fn run(cfg: Config) -> Result<(), String> {
             info!("server_ip.txt answers {ip}");
         }
         check_serve_dir(&cfg.http.root, server_ip.is_some());
-        let site = crate::http::Site { root: cfg.http.root.clone(), accounts: accounts.clone(), auto_register: cfg.accounts.auto_register, server_ip };
+        let site = crate::http::Site::new(cfg.http.root.clone(), accounts.clone(), cfg.accounts.auto_register, server_ip);
+        if accounts.is_some() {
+            login_tokens = Some(site.tokens.clone());
+        }
         tokio::spawn(crate::http::serve(l, Arc::new(site)));
     }
 
@@ -108,6 +113,9 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         session_name: cfg.server.session_name.clone(),
         host_player_name: cfg.server.host_player_name.clone(),
         dump: cfg.server.dump,
+        // every player slot except slot 0 (the server) and the two author slots
+        max_sessions: (cfg.q3d.slots.min(crate::q3d_server::MAX_SLOTS) as usize).saturating_sub(3).max(1),
+        max_per_ip: cfg.udp.max_per_ip,
         ..HostConfig::default()
     };
     let q3d_cfg = Q3dConfig {
@@ -117,6 +125,9 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         slots: cfg.q3d.slots,
     };
     let mut server = Server::new(host_cfg, q3d_cfg, Instant::now(), random_guid());
+    if let Some(tokens) = login_tokens {
+        server.q3d.set_symbol_check(Arc::new(move |sym: &[u8]| tokens.take(std::time::Instant::now(), sym)));
+    }
     match tef_cgr::load_network_vars(&cfg.game.dir) {
         Ok(vars) => {
             match login_vars(&vars) {
@@ -139,7 +150,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
             if row >= 2 {
                 server.q3d.reserve_slot(row);
                 server.q3d.reserve_slot(row - 1);
-                let a = crate::author::Authoring::new(row, row - 1);
+                let a = crate::author::Authoring::new(row, row - 1).with_spawn(cfg.author.spawn);
                 a.activate(&mut server.q3d);
                 server.author = Some(a);
                 info!("author powers: the server acts as author through slot {row} (reserved; `power` in the console)");
@@ -156,8 +167,16 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 info!("world state: {n} server-owned variables, {restored} restored from the database");
             }
         }
+        Err(e) if cfg.game.require_tables => {
+            return Err(format!(
+                "cannot read networkValues.cgr under {}: {e}. It is required ([game] require_tables): without it the server cannot \
+                 tell which player may write which variable",
+                cfg.game.dir.display()
+            ))
+        }
         Err(e) => warn!(
-            "cannot read networkValues.cgr under {}: {e}; logins stay guests and world state is not available (set [game] dir)",
+            "cannot read networkValues.cgr under {}: {e}; logins stay guests, world state is not available and client writes \
+             are not checked (set [game] dir; don't run it like this on the internet)",
             cfg.game.dir.display()
         ),
     }
@@ -179,6 +198,9 @@ pub async fn run(cfg: Config) -> Result<(), String> {
             r = sock.recv_from(&mut buf) => match r {
                 Ok((n, from)) => {
                     if !cfg.udp.allow_lan && !local.is_local(from.ip()) {
+                        if rejected.len() > 1024 {
+                            rejected.clear();
+                        }
                         let t = rejected.entry(from.ip()).or_insert_with(|| Instant::now() - Duration::from_secs(3600));
                         if t.elapsed() > Duration::from_secs(60) {
                             warn!(peer = %from, "datagram from another machine rejected (set udp.allow_lan = true to allow)");
@@ -315,7 +337,7 @@ fn check_serve_dir(root: &std::path::Path, dynamic_ip: bool) {
             continue;
         }
         if !root.join(f).is_file() {
-            warn!("missing {} under {} - the client needs it to start networking; run tools\\setup-serve.ps1", f, root.display());
+            warn!("missing {} under {} - needed only by clients that fetch the bootstrap files from this server (unpatched with a hosts entry, or tef-modder online mode); see tools\\setup-serve.ps1", f, root.display());
         }
     }
 }

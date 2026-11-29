@@ -1,4 +1,4 @@
-﻿# Running tef-server against the real client
+# Running tef-server against the real client
 
 One-time:
 1. Build: `cargo build -p tef-server --release`
@@ -33,8 +33,9 @@ Type into the server's window while it runs:
   `power rain 0` (clear), `power rain 3` / `-3` (moon on / off), `power sound 3 at 1` (wolf howl at slot 1's deer), `power present at 1`,
   `power news text Hello forest`. Persistent ones (night, rain, forest, tint, music, twin gods, mood) are remembered
   for late joiners; `power reset` restores the defaults. `power status` shows which author variables each connected
-  client has registered (a client ignores values it has not registered). The server's author uses a reserved slot
-  (the last of `[q3d] slots`), which players never get. Every power and its values: [POWERS.md](POWERS.md).
+  client has registered (a client ignores values it has not registered). The server's author uses two reserved slots
+  (the last two of `[q3d] slots`), which players never get; for the twin gods and the god sphere they appear as deer
+  at the spawn point (`[author] spawn` in tef.toml to fix the place). Every power and its values: [POWERS.md](POWERS.md).
 - `account list | add | passwd | set | admin <name> on|off | del` - same as the offline CLI
 - `shutdown`
 Admin status can only be granted here or with the CLI (`tef-server account admin <name> on`), never from the game

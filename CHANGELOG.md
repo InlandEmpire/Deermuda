@@ -1,10 +1,37 @@
 ﻿# Changelog
 
+## 0.3.0 (early)
+Ready to run on the internet (see [docs/SECURITY.md](docs/SECURITY.md) and [docs/DOCKER.md](docs/DOCKER.md)).
+- Game traffic:
+  - Clients may only write their own player row. Writes to other players' variables, to the server-owned world
+    state and to the author rows are ignored, so a modified client can no longer trigger author powers for everyone.
+    Ownership claims are checked the same way.
+  - Login names and login messages are no longer relayed to other players.
+  - A login symbol is only published if a recent web login produced it (no wearing someone else's symbol).
+  - Budgets for unknown items, group names, value sizes and large packages.
+- DirectPlay: enum answers are rate-limited (no reflection), sessions are capped (total, per address, half-open
+  handshakes), messages are limited to 1 MB and player names are sanitized.
+- HTTP:
+  - connection caps (total and per address);
+  - a deadline for each request head, write timeouts, and a cap on requests per connection;
+  - failed-login lockouts (per address and per account name) and registration limits (per address, per hour,
+    total);
+  - symlink-safe static files and escaped log lines; passwords are never logged.
+- Accounts: passwords are hashed with PBKDF2-HMAC-SHA256 (100,000 rounds, 128-bit salt), and older hashes are
+  upgraded on login. New names have at most 32 characters, passwords at most 128 bytes; spell data is reduced to
+  what the game sends.
+- Docker:
+  - works on Linux: it needs only `networkValues.cgr` in the data folder, and refuses to start without it
+    (`[game] require_tables`);
+  - non-root user, read-only filesystem, no capabilities, resource limits, rotated logs, pinned toolchain.
+- `#![forbid(unsafe_code)]` in every crate; new `[udp] max_per_ip` option.
+
 ## 0.2.0 (early)
 - Author powers from the server console: `power <name> [value] [at <slot>] [as <slot>] [text ...]`, with
   `power list`, `power status` (which author variables each client has registered) and `power reset`. The server
-  acts as an author through a reserved player slot that stays active while idle. Its author has a deer position at
-  the spawn point, so place-bound powers, the twin gods and the god sphere have somewhere to appear. All 25 powers
+  acts as an author through two reserved player slots that stay active while idle. For the twin gods and the god
+  sphere they appear as two deer at the spawn point (where the latest joining player appeared, or `[author] spawn`
+  in the config), so the gods have somewhere to appear. All 25 powers
   are decoded from the game's graphs, with named types and values. Persistent powers (night, weather, forest, tint,
   music, twin gods) are saved and replayed to players who join later. Guide: [docs/POWERS.md](docs/POWERS.md).
 - Console commands and their replies are written to the log (account passwords redacted).

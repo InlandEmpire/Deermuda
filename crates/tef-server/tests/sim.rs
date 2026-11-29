@@ -537,6 +537,154 @@ fn web_login_with_real_game_variables() {
 }
 
 /// Author power from the console reaches a client, with the real Author Data GUIDs (skipped without the game).
+/// Internet-facing abuse: floods from spoofed addresses must not amplify, grow memory without bound, or panic.
+#[test]
+fn floods_from_spoofed_addresses_are_bounded() {
+    let mut s = Sim::new();
+    let now = s.now;
+    let mut out = Vec::new();
+    let addr = |i: u32| -> SocketAddr { SocketAddr::from(([10, (i >> 16) as u8, (i >> 8) as u8, i as u8], 2302)) };
+    // enum queries: one address gets at most a handful of answers, the whole server at most 50 per second
+    let q = EnumPacket::Query(EnumQuery { enum_payload: 1, app_guid: Some(TEF_APP_GUID), app_data: vec![] }).encode();
+    for _ in 0..100 {
+        s.server.datagram(now, addr(1), &q, &mut out);
+    }
+    assert_eq!(out.len(), 10, "per-address enum limit");
+    out.clear();
+    for i in 0..1000 {
+        s.server.datagram(now, addr(100 + i), &q, &mut out);
+    }
+    assert!(out.len() <= 50, "global enum limit: {}", out.len());
+    out.clear();
+    // CONNECT from thousands of spoofed addresses: only a bounded number of half-open sessions, replies no larger
+    // than the request
+    let c = Frame::Connect(ConnectFrame { command: cmd::CFRAME | cmd::POLL, op: op::CONNECT, msg_id: 0, rsp_id: 0, version: 0x0001_0006, session_id: 7, timestamp: 0 }).encode();
+    for i in 0..5000 {
+        s.server.datagram(now, addr(10_000 + i), &c, &mut out);
+    }
+    assert!(out.len() <= 32, "handshake cap: {}", out.len());
+    assert!(out.iter().all(|(_, d)| d.len() <= c.len() + 4), "no amplification");
+    // a single address cannot open more than 8 sessions (different ports)
+    out.clear();
+    let mut s2 = Sim::new();
+    for port in 0..50u16 {
+        s2.server.datagram(now, SocketAddr::from(([10, 9, 9, 9], 3000 + port)), &c, &mut out);
+    }
+    assert_eq!(out.len(), 8, "per-address session cap");
+    // random garbage from many addresses never panics and leaves no state behind
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut rnd = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let mut s3 = Sim::new();
+    for i in 0..20_000u32 {
+        let len = (rnd() % 64) as usize;
+        let mut d: Vec<u8> = (0..len).map(|_| rnd() as u8).collect();
+        // bias towards valid-looking headers (DFRAME / CFRAME bits) so the deeper parsers get exercised
+        if let Some(b) = d.first_mut() {
+            *b = [0x88u8, 0x80, 0x3f, 0x00, *b][(i % 5) as usize];
+        }
+        s3.server.datagram(now, addr(i % 300), &d, &mut out);
+        out.clear();
+    }
+    s3.server.tick(now + Duration::from_secs(20), &mut out);
+    s3.server.tick(now + Duration::from_secs(120), &mut out);
+}
+
+#[test]
+fn god_powers_show_author_deer_at_the_spawn_point() {
+    let dir = std::path::Path::new(r"C:\Program Files (x86)\Tale of Tales\The Endless Forest 3");
+    let Ok(vars) = tef_cgr::load_network_vars(dir) else { return };
+    let mut s = Sim::new();
+    s.server.q3d.set_world_vars(tef_server::run::world_vars(&vars));
+    s.server.q3d.set_player_vars(vars.iter().filter(|v| v.table == "PlayerData").map(|v| ((v.column.clone(), v.row), v.guid)).collect());
+    let (row, partner) = (62usize, 61usize);
+    s.server.q3d.reserve_slot(row);
+    s.server.q3d.reserve_slot(partner);
+    let persona = tef_server::author::Authoring::new(row, partner);
+    persona.activate(&mut s.server.q3d);
+    s.server.author = Some(persona);
+    let live = |s: &mut Sim, cmd: &str| -> String {
+        let now = s.now;
+        let r = match tef_server::console::live(&mut s.server, None, cmd, now) {
+            tef_server::console::Outcome::Reply(r) => r,
+            _ => panic!(),
+        };
+        let mut out = Vec::new();
+        s.server.flush(s.now, &mut out);
+        for (to, d) in out {
+            s.wire.push_back((true, to, d));
+        }
+        r
+    };
+    let a = s.add(2302, "alpha");
+    s.connect(a);
+    // no player has appeared yet: no spawn point
+    assert!(live(&mut s, "power godsphere 3").contains("no spawn point"));
+    // alpha registers its deer matrix and a few author/player items, then shows up somewhere
+    let pd = |col: &str, r: u32| vars.iter().find(|v| v.table == "PlayerData" && v.column == col && v.row == r).unwrap().guid;
+    let ad = |col: &str, r: u32| vars.iter().find(|v| v.table == "Author Data" && v.column == col && v.row == r).unwrap().guid;
+    let (own_deer, deer62, deer61, req61, req62, val62) =
+        (pd("Deer matrix", 1), pd("Deer matrix", 62), pd("Deer matrix", 61), ad("Author Power Request val", 61), ad("Author Power Request val", 62), ad("Author Power  Data val", 62));
+    let mut m = ClientMsg::GroupIdRequest { name: b"Default\0".to_vec() }.encode();
+    for x in [own_deer, deer62, deer61, req61, req62, val62] {
+        m.extend(ClientMsg::RequestItemId { guid: x }.encode());
+    }
+    s.send_app(a, &m);
+    s.run(Duration::from_millis(50), Duration::from_millis(10));
+    let ids: HashMap<Guid, u16> = s.c(a).server_msgs().into_iter().filter_map(|m| if let ServerMsg::ItemId { guid, item } = m { Some((guid, item)) } else { None }).collect();
+    let mut spawn = [0f32; 16];
+    spawn[0] = 1.0;
+    spawn[5] = 1.0;
+    spawn[10] = 1.0;
+    spawn[15] = 1.0;
+    spawn[12] = 150.0;
+    spawn[13] = 0.5;
+    spawn[14] = -60.0;
+    let spawn_bytes: Vec<u8> = spawn.iter().flat_map(|f| f.to_le_bytes()).collect();
+    s.send_app(a, &ClientMsg::GroupData(GroupData { group: 0, entries: vec![(ids[&own_deer], spawn_bytes)] }).encode());
+    s.run(Duration::from_millis(50), Duration::from_millis(10));
+    assert_eq!(s.server.q3d.last_spawn().map(|(slot, _)| slot), Some(1));
+    // the god sphere: both author deer appear at the spawn point, slot 61 acts first, then 62 fires power 24
+    let r = live(&mut s, "power godsphere 3");
+    assert!(r.contains("fires in") && r.contains("150.0"), "{r}");
+    s.run(Duration::from_millis(100), Duration::from_millis(10));
+    let msgs = s.c(a).server_msgs();
+    for slot in [61u32, 62] {
+        assert!(msgs.contains(&ServerMsg::PlayerState { index: slot, active: true }), "slot {slot} shown as a player");
+    }
+    let latest = |s: &Sim, id: u16| -> Option<Vec<u8>> {
+        s.c(a).server_msgs().into_iter().filter_map(|m| if let ServerMsg::GroupData(g) = m { g.entries.into_iter().find(|e| e.0 == id).map(|e| e.1) } else { None }).last()
+    };
+    let x_of = |m: &[u8]| f32::from_le_bytes([m[48], m[49], m[50], m[51]]);
+    assert_eq!(latest(&s, ids[&deer62]).map(|m| x_of(&m)), Some(150.9), "god 1 deer next to the spawn point");
+    assert_eq!(latest(&s, ids[&deer61]).map(|m| x_of(&m)), Some(149.1), "god 2 deer on the other side");
+    // nothing fires before the clients had time to load the deer
+    let fired = Some(24f32.to_le_bytes().to_vec());
+    assert_ne!(latest(&s, ids[&req62]), fired);
+    s.run(Duration::from_millis(4200), Duration::from_millis(50));
+    assert_eq!(latest(&s, ids[&req61]), Some(0.25f32.to_le_bytes().to_vec()), "partner touched (idle request)");
+    assert_ne!(latest(&s, ids[&req62]), fired, "power not yet: partner first");
+    s.run(Duration::from_millis(800), Duration::from_millis(50));
+    assert_eq!(latest(&s, ids[&req62]), Some(24f32.to_le_bytes().to_vec()), "god sphere through row 62");
+    assert_eq!(latest(&s, ids[&val62]), Some(3f32.to_le_bytes().to_vec()));
+    // the deer leave about a minute later
+    s.run(Duration::from_secs(62), Duration::from_millis(200));
+    let msgs = s.c(a).server_msgs();
+    assert!(msgs.contains(&ServerMsg::PlayerState { index: 62, active: false }), "author deer hidden again");
+    // twin gods stay until switched off, and name both author slots for late joiners
+    let r = live(&mut s, "power twingods 1");
+    assert!(r.contains("62.61"), "{r}");
+    s.run(Duration::from_secs(70), Duration::from_millis(200));
+    assert!(s.server.author.as_ref().unwrap().is_embodied(), "twin gods keep the deer");
+    live(&mut s, "power twingods 0");
+    s.run(Duration::from_secs(16), Duration::from_millis(200));
+    assert!(!s.server.author.as_ref().unwrap().is_embodied(), "twin gods off: deer hidden");
+}
+
 #[test]
 fn console_author_power_reaches_clients() {
     let dir = std::path::Path::new(r"C:\Program Files (x86)\Tale of Tales\The Endless Forest 3");

@@ -1,4 +1,4 @@
-﻿//! Player accounts (SQLite), standing in for the original website's registration database.
+//! Player accounts (SQLite), standing in for the original website's registration database.
 //!
 //! The client logs in over plain HTTP: `register/logingetdata.php?name=<n>&pass=<p>`. The reply is parsed by
 //! TextFilter channels in `engine/network/Player/LoginRequest.cgr`, rows split on `\n`:
@@ -53,10 +53,95 @@ pub struct Accounts {
     db: Connection,
 }
 
-fn hash(salt: &str, password: &str) -> String {
+/// The original (0.1/0.2) scheme: one SHA-256 of "salt:password". Still accepted, upgraded on the next login.
+fn legacy_hash(salt: &str, password: &str) -> String {
     let d = Sha256::digest(format!("{salt}:{password}").as_bytes());
     tef_proto::wire::hex(&d[..])
 }
+
+/// PBKDF2 rounds for new hashes (cheaper in debug builds so the tests stay fast; the count is stored per hash).
+const PBKDF2_ROUNDS: u32 = if cfg!(debug_assertions) { 1_000 } else { 100_000 };
+
+/// HMAC-SHA256 with the key pads absorbed once (`inner`/`outer` are cloned per use).
+struct Hmac {
+    inner: Sha256,
+    outer: Sha256,
+}
+
+impl Hmac {
+    fn new(key: &[u8]) -> Hmac {
+        let mut k = [0u8; 64];
+        if key.len() > 64 {
+            k[..32].copy_from_slice(&Sha256::digest(key));
+        } else {
+            k[..key.len()].copy_from_slice(key);
+        }
+        let (mut inner, mut outer) = (Sha256::new(), Sha256::new());
+        inner.update(k.map(|b| b ^ 0x36));
+        outer.update(k.map(|b| b ^ 0x5c));
+        Hmac { inner, outer }
+    }
+
+    fn mac(&self, data: &[u8]) -> [u8; 32] {
+        let mut i = self.inner.clone();
+        i.update(data);
+        let mut o = self.outer.clone();
+        o.update(i.finalize());
+        o.finalize().into()
+    }
+}
+
+/// PBKDF2-HMAC-SHA256, one 32-byte block (RFC 8018).
+fn pbkdf2(password: &str, salt: &str, rounds: u32) -> [u8; 32] {
+    let h = Hmac::new(password.as_bytes());
+    let mut s = salt.as_bytes().to_vec();
+    s.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = h.mac(&s);
+    let mut out = u;
+    for _ in 1..rounds {
+        u = h.mac(&u);
+        for (o, x) in out.iter_mut().zip(u) {
+            *o ^= x;
+        }
+    }
+    out
+}
+
+/// Stored form: `pbkdf2-sha256$<rounds>$<hex>`.
+fn hash(salt: &str, password: &str) -> String {
+    format!("pbkdf2-sha256${PBKDF2_ROUNDS}${}", tef_proto::wire::hex(&pbkdf2(password, salt, PBKDF2_ROUNDS)))
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Does `password` match the stored hash? (second value: the hash should be upgraded)
+fn verify(salt: &str, stored: &str, password: &str) -> (bool, bool) {
+    if let Some(rest) = stored.strip_prefix("pbkdf2-sha256$") {
+        let Some((rounds, hex)) = rest.split_once('$') else { return (false, false) };
+        let Ok(rounds) = rounds.parse::<u32>() else { return (false, false) };
+        if rounds == 0 || rounds > 10_000_000 {
+            return (false, false);
+        }
+        let ok = ct_eq(tef_proto::wire::hex(&pbkdf2(password, salt, rounds)).as_bytes(), hex.as_bytes());
+        (ok, ok && rounds < PBKDF2_ROUNDS)
+    } else {
+        let ok = ct_eq(legacy_hash(salt, password).as_bytes(), stored.as_bytes());
+        (ok, ok)
+    }
+}
+
+fn new_salt() -> String {
+    format!("{:016x}{:016x}", random_u64(), random_u64())
+}
+
+/// Passwords longer than this are refused (the client sends them in a URL; this bounds hashing work).
+pub const MAX_PASSWORD: usize = 128;
+/// Names of new accounts (existing longer names keep working).
+pub const MAX_NEW_NAME: usize = 32;
+/// Auto-registration stops at this many accounts (`tef-server account add` still works).
+pub const MAX_ACCOUNTS: usize = 10_000;
 
 fn random_u64() -> u64 {
     use std::hash::{BuildHasher, Hasher};
@@ -151,8 +236,11 @@ impl Accounts {
 
     /// Create an account. A random unused symbol is chosen unless one is given.
     pub fn create(&self, name: &str, password: &str, symbol: Option<&str>) -> Result<Account, String> {
-        if !valid_name(name) {
-            return Err("invalid name".into());
+        if !valid_name(name) || name.chars().count() > MAX_NEW_NAME || name.trim() != name {
+            return Err(format!("invalid name (1-{MAX_NEW_NAME} characters, no control characters, no leading/trailing spaces)"));
+        }
+        if password.is_empty() || password.len() > MAX_PASSWORD {
+            return Err(format!("the password must be 1-{MAX_PASSWORD} bytes"));
         }
         if self.get(name).map_err(|e| e.to_string())?.is_some() {
             return Err(format!("account {name:?} already exists"));
@@ -168,7 +256,7 @@ impl Accounts {
                 }
             },
         };
-        let salt = format!("{:016x}", random_u64());
+        let salt = new_salt();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         self.db
             .execute(
@@ -213,7 +301,7 @@ impl Accounts {
     }
 
     pub fn set_password(&self, name: &str, password: &str) -> rusqlite::Result<bool> {
-        let salt = format!("{:016x}", random_u64());
+        let salt = new_salt();
         Ok(self.db.execute("UPDATE accounts SET salt = ?2, hash = ?3 WHERE name = ?1", params![name, salt, hash(&salt, password)])? > 0)
     }
 
@@ -237,7 +325,25 @@ impl Accounts {
     }
 
     fn check(&self, name: &str, password: &str) -> rusqlite::Result<Option<Result<Account, ()>>> {
-        Ok(self.row(name)?.map(|(salt, h, a)| if hash(&salt, password) == h { Ok(a) } else { Err(()) }))
+        if password.len() > MAX_PASSWORD {
+            return Ok(self.row(name)?.map(|_| Err(())));
+        }
+        let Some((salt, stored, a)) = self.row(name)? else { return Ok(None) };
+        let (ok, upgrade) = verify(&salt, &stored, password);
+        if !ok {
+            return Ok(Some(Err(())));
+        }
+        if upgrade {
+            let salt = new_salt();
+            if let Err(e) = self.db.execute("UPDATE accounts SET salt = ?2, hash = ?3 WHERE name = ?1", params![a.name, salt, hash(&salt, password)]) {
+                tracing::warn!("could not upgrade the password hash of {:?}: {e}", a.name);
+            }
+        }
+        Ok(Some(Ok(a)))
+    }
+
+    pub fn count(&self) -> rusqlite::Result<usize> {
+        self.db.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get::<_, i64>(0)).map(|n| n as usize)
     }
 
     pub fn login(&self, name: &str, password: &str, auto_register: bool) -> Login {
@@ -247,7 +353,7 @@ impl Accounts {
                 Login::Ok(a)
             }
             Ok(Some(Err(()))) => Login::WrongPassword,
-            Ok(None) if auto_register && valid_name(name) && !password.is_empty() => match self.create(name, password, None) {
+            Ok(None) if auto_register && self.count().is_ok_and(|n| n < MAX_ACCOUNTS) => match self.create(name, password, None) {
                 Ok(a) => Login::Created(a),
                 Err(_) => Login::Unknown,
             },
@@ -263,7 +369,8 @@ impl Accounts {
     pub fn save_spells(&self, name: &str, password: &str, spell_data: &str) -> bool {
         match self.check(name, password) {
             Ok(Some(Ok(a))) => {
-                let clean: String = spell_data.chars().filter(|c| !c.is_control()).take(4096).collect();
+                // the game sends e.g. "2.,6,19,18"; it is echoed back in the login reply, so keep it short and clean
+                let clean: String = spell_data.chars().filter(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | ';' | '-')).take(256).collect();
                 self.db.execute("UPDATE accounts SET spell_data = ?2 WHERE name = ?1", params![a.name, clean]).map(|n| n > 0).unwrap_or(false)
             }
             _ => false,
@@ -274,6 +381,36 @@ impl Accounts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pbkdf2_matches_rfc_vectors() {
+        // RFC 7914 section 11 / common PBKDF2-HMAC-SHA256 vectors
+        assert_eq!(tef_proto::wire::hex(&pbkdf2("password", "salt", 1)), "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+        assert_eq!(tef_proto::wire::hex(&pbkdf2("password", "salt", 2)), "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43");
+        assert_eq!(tef_proto::wire::hex(&pbkdf2("password", "salt", 4096)), "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
+    }
+
+    #[test]
+    fn legacy_hashes_are_upgraded() {
+        let a = Accounts::in_memory().unwrap();
+        a.create("Old", "pw", Some("OldD")).unwrap();
+        // store a 0.2-style hash
+        let salt = "0123456789abcdef";
+        a.db.execute("UPDATE accounts SET salt = ?2, hash = ?3 WHERE name = ?1", params!["Old", salt, legacy_hash(salt, "pw")]).unwrap();
+        assert!(matches!(a.login("Old", "nope", false), Login::WrongPassword));
+        assert!(matches!(a.login("Old", "pw", false), Login::Ok(_)));
+        let (_, stored, _) = a.row("Old").unwrap().unwrap();
+        assert!(stored.starts_with("pbkdf2-sha256$"), "{stored}");
+        assert!(matches!(a.login("Old", "pw", false), Login::Ok(_)), "still works after the upgrade");
+        // limits on new accounts
+        assert!(a.create("x".repeat(MAX_NEW_NAME + 1).as_str(), "pw", None).is_err());
+        assert!(a.create(" padded", "pw", None).is_err());
+        assert!(a.create("Long", &"p".repeat(MAX_PASSWORD + 1), None).is_err());
+        assert!(matches!(a.login("Old", &"p".repeat(MAX_PASSWORD + 1), false), Login::WrongPassword));
+        // spell data is reduced to what the game sends
+        assert!(a.save_spells("Old", "pw", "2.,6,19,18\r\nEvil"));
+        assert_eq!(a.get("Old").unwrap().unwrap().spell_data, "2.,6,19,18");
+    }
 
     #[test]
     fn login_flow() {

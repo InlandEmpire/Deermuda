@@ -2,15 +2,25 @@
 //! (`patches/WebInterface3.4.cgr`, `patches/WebBasedObjects3.4.cgr`, `patches/server_ip.txt`, `News.cgr`,
 //! `register/ticket.txt`). Supports GET/HEAD and keep-alive (the client reuses connections).
 
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
 
 use crate::accounts::{Accounts, Login};
+use crate::guard::{LoginTokens, Throttle};
+
+/// Whole request head must arrive within this (stops clients that trickle bytes to hold connections).
+const HEAD_DEADLINE: Duration = Duration::from_secs(20);
+/// Sending one response may take at most this long.
+const WRITE_DEADLINE: Duration = Duration::from_secs(30);
+/// Requests on one keep-alive connection.
+const MAX_REQUESTS: usize = 100;
+const MAX_HEAD: usize = 16 * 1024;
 
 /// What the HTTP side serves: static files under `root` plus the register/*.php account endpoints.
 pub struct Site {
@@ -19,15 +29,35 @@ pub struct Site {
     pub auto_register: bool,
     /// Answer for patches/server_ip.txt (instead of the file).
     pub server_ip: Option<String>,
+    pub throttle: Arc<Throttle>,
+    /// Successful web logins, so the game server only publishes symbols that a login produced.
+    pub tokens: Arc<LoginTokens>,
+}
+
+impl Site {
+    pub fn new(root: PathBuf, accounts: Option<Arc<Mutex<Accounts>>>, auto_register: bool, server_ip: Option<String>) -> Site {
+        Site { root, accounts, auto_register, server_ip, throttle: Arc::default(), tokens: Arc::default() }
+    }
 }
 
 pub async fn serve(listener: TcpListener, site: Arc<Site>) {
+    let mut refused: u64 = 0;
     loop {
         match listener.accept().await {
             Ok((sock, peer)) => {
                 let site = site.clone();
+                // claim a connection slot before spending anything on it
+                let Some(slot) = Throttle::connection(&site.throttle, peer.ip()) else {
+                    refused += 1;
+                    if refused.is_power_of_two() {
+                        warn!(%peer, refused, "HTTP connection refused: too many open connections");
+                    }
+                    drop(sock);
+                    continue;
+                };
                 tokio::spawn(async move {
-                    if let Err(e) = connection(sock, &site).await {
+                    let _slot = slot;
+                    if let Err(e) = connection(sock, site).await {
                         debug!(%peer, "http connection ended: {e}");
                     }
                 });
@@ -74,20 +104,21 @@ fn parse_request(head: &str) -> Option<Request> {
     Some(Request { method, target, keep_alive, host })
 }
 
-async fn connection(mut sock: TcpStream, site: &Site) -> std::io::Result<()> {
+async fn connection(mut sock: TcpStream, site: Arc<Site>) -> std::io::Result<()> {
     let peer = sock.peer_addr()?;
     let mut buf: Vec<u8> = Vec::new();
-    loop {
-        // read one request head
+    for _ in 0..MAX_REQUESTS {
+        // read one request head, all of it within the deadline
+        let deadline = tokio::time::Instant::now() + HEAD_DEADLINE;
         let end = loop {
             if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 break i;
             }
-            if buf.len() > 32 * 1024 {
+            if buf.len() > MAX_HEAD {
                 return Ok(());
             }
             let mut tmp = [0u8; 4096];
-            let n = match tokio::time::timeout(Duration::from_secs(20), sock.read(&mut tmp)).await {
+            let n = match tokio::time::timeout_at(deadline, sock.read(&mut tmp)).await {
                 Ok(r) => r?,
                 Err(_) => return Ok(()),
             };
@@ -99,8 +130,17 @@ async fn connection(mut sock: TcpStream, site: &Site) -> std::io::Result<()> {
         let head = String::from_utf8_lossy(&buf[..end]).to_string();
         buf.drain(..end + 4);
         let Some(req) = parse_request(&head) else { return Ok(()) };
-        let (status, body, ctype, mtime) = respond(&req, site);
-        info!(%peer, host = %req.host, "HTTP {} {} -> {} ({} bytes)", req.method, redact(&req.target), status, body.len());
+        // account work hashes passwords on purpose slowly: keep it off the async threads
+        let (req, (status, body, ctype, mtime)) = {
+            let site = site.clone();
+            tokio::task::spawn_blocking(move || {
+                let r = respond(&req, &site, peer.ip(), Instant::now());
+                (req, r)
+            })
+            .await
+            .map_err(std::io::Error::other)?
+        };
+        info!(%peer, host = %req.host.escape_debug(), "HTTP {} {} -> {} ({} bytes)", req.method.escape_debug(), redact(&req.target).escape_debug(), status, body.len());
         let mut h = format!(
             "HTTP/1.1 {status}\r\nDate: {}\r\nServer: tef-server\r\nContent-Length: {}\r\nContent-Type: {ctype}\r\nConnection: {}\r\n",
             http_date(SystemTime::now()),
@@ -111,15 +151,24 @@ async fn connection(mut sock: TcpStream, site: &Site) -> std::io::Result<()> {
             h.push_str(&format!("Last-Modified: {}\r\n", http_date(m)));
         }
         h.push_str("\r\n");
-        sock.write_all(h.as_bytes()).await?;
-        if !req.method.eq_ignore_ascii_case("HEAD") {
-            sock.write_all(&body).await?;
+        let head_only = req.method.eq_ignore_ascii_case("HEAD");
+        let write = async {
+            sock.write_all(h.as_bytes()).await?;
+            if !head_only {
+                sock.write_all(&body).await?;
+            }
+            std::io::Result::Ok(())
+        };
+        match tokio::time::timeout(WRITE_DEADLINE, write).await {
+            Ok(r) => r?,
+            Err(_) => return Ok(()),
         }
         if !req.keep_alive {
-            sock.shutdown().await?;
+            let _ = tokio::time::timeout(Duration::from_secs(2), sock.shutdown()).await;
             return Ok(());
         }
     }
+    Ok(())
 }
 
 /// Hide `pass=` values in logs.
@@ -142,38 +191,66 @@ pub fn query(target: &str) -> Vec<(String, String)> {
 }
 
 /// register/logingetdata.php, register/logingetdataDEV.php, register/saveplayerdata.php
-fn php(req: &Request, site: &Site, script: &str) -> Option<(&'static str, Vec<u8>, &'static str, Option<SystemTime>)> {
+fn php(req: &Request, site: &Site, script: &str, ip: IpAddr, now: Instant) -> Option<(&'static str, Vec<u8>, &'static str, Option<SystemTime>)> {
     let accounts = site.accounts.as_ref()?;
+    if !matches!(script, "logingetdata.php" | "logingetdatadev.php" | "saveplayerdata.php") {
+        return None;
+    }
     let q = query(&req.target);
     let get = |k: &str| q.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()).unwrap_or_default();
     let (name, pass) = (get("name"), get("pass"));
+    let shown = name.escape_debug().to_string();
+    let th = &site.throttle;
+    // too many failures from this address or for this name: answer like a wrong password, without checking
+    if th.login_blocked(now, ip, &name) {
+        warn!(name = %shown, %ip, "login refused: too many failed attempts (try again in 15 minutes)");
+        return Some(("200 OK", b"Wrong password.\n".to_vec(), "text/html", None));
+    }
     let db = accounts.lock().unwrap_or_else(|e| e.into_inner());
     let body = match script {
         "logingetdata.php" | "logingetdatadev.php" => {
-            let r = db.login(&name, &pass, site.auto_register);
+            let may_register = site.auto_register && th.may_register(now, ip);
+            let r = db.login(&name, &pass, may_register);
             match &r {
-                Login::Ok(a) => info!(name = %a.name, symbol = %a.symbol, admin = a.admin, "web login ok"),
-                Login::Created(a) => info!(name = %a.name, symbol = %a.symbol, "web login: new account registered"),
-                Login::WrongPassword => warn!(name = %name, "web login: wrong password"),
-                Login::Unknown => warn!(name = %name, "web login: unknown account (create one with `tef-server account add`)"),
+                Login::Ok(a) => {
+                    info!(name = %a.name.escape_debug(), symbol = %a.symbol, admin = a.admin, "web login ok");
+                    site.tokens.issue(now, &a.symbol);
+                }
+                Login::Created(a) => {
+                    info!(name = %a.name.escape_debug(), symbol = %a.symbol, %ip, "web login: new account registered");
+                    th.registered(now, ip);
+                    site.tokens.issue(now, &a.symbol);
+                }
+                Login::WrongPassword => {
+                    warn!(name = %shown, %ip, "web login: wrong password");
+                    th.login_failed(now, ip, &name);
+                }
+                Login::Unknown => {
+                    if site.auto_register && !may_register {
+                        warn!(name = %shown, %ip, "web login: not registered (registration limit for now)");
+                    } else {
+                        warn!(name = %shown, "web login: unknown account (create one with `tef-server account add`)");
+                    }
+                    th.login_failed(now, ip, &name);
+                }
             }
             r.response()
         }
-        "saveplayerdata.php" => {
+        _ => {
             if db.save_spells(&name, &pass, &get("spelldata")) {
-                info!(name = %name, spells = %get("spelldata"), "player data saved");
+                info!(name = %shown, "player data saved");
                 "OK\n".to_string()
             } else {
-                warn!(name = %name, "saveplayerdata: bad credentials");
+                warn!(name = %shown, %ip, "saveplayerdata: bad credentials");
+                th.login_failed(now, ip, &name);
                 "Wrong password.\n".to_string()
             }
         }
-        _ => return None,
     };
     Some(("200 OK", body.into_bytes(), "text/html", None))
 }
 
-fn respond(req: &Request, site: &Site) -> (&'static str, Vec<u8>, &'static str, Option<SystemTime>) {
+fn respond(req: &Request, site: &Site, ip: IpAddr, now: Instant) -> (&'static str, Vec<u8>, &'static str, Option<SystemTime>) {
     let get = req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD");
     if !get {
         return ("405 Method Not Allowed", b"method not allowed".to_vec(), "text/plain", None);
@@ -186,7 +263,7 @@ fn respond(req: &Request, site: &Site) -> (&'static str, Vec<u8>, &'static str, 
         }
     }
     if let Some(script) = lower.strip_prefix("/theendlessforest/register/") {
-        if let Some(r) = php(req, site, script) {
+        if let Some(r) = php(req, site, script, ip, now) {
             return r;
         }
     }
@@ -202,7 +279,7 @@ fn respond(req: &Request, site: &Site) -> (&'static str, Vec<u8>, &'static str, 
             ("200 OK", data, ctype, mtime)
         }
         None => {
-            warn!("HTTP 404 for {}", req.target);
+            debug!("HTTP 404 for {}", redact(&req.target).escape_debug());
             ("404 Not Found", b"not found".to_vec(), "text/plain", None)
         }
     }
@@ -219,11 +296,13 @@ pub fn resolve(root: &Path, url_path: &str) -> Option<PathBuf> {
             _ => return None,
         }
     }
-    if out.is_file() {
-        Some(out)
-    } else {
-        None
+    if !out.is_file() {
+        return None;
     }
+    // a symlink inside the served folder must not lead outside it
+    let real = std::fs::canonicalize(&out).ok()?;
+    let base = std::fs::canonicalize(root).ok()?;
+    real.starts_with(&base).then_some(out)
 }
 
 fn percent_decode(s: &str) -> Option<String> {
@@ -302,10 +381,11 @@ mod tests {
     fn php_endpoints() {
         let accounts = Accounts::in_memory().unwrap();
         accounts.create("Deer", "pw", Some("FTiy")).unwrap();
-        let site = Site { root: std::env::temp_dir(), accounts: Some(Arc::new(Mutex::new(accounts))), auto_register: false, server_ip: Some("10.0.0.5".into()) };
+        let site = Site::new(std::env::temp_dir(), Some(Arc::new(Mutex::new(accounts))), false, Some("10.0.0.5".into()));
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
         let call = |t: &str| {
             let r = Request { method: "GET".into(), target: t.into(), keep_alive: true, host: "Tale-of-Tales.com".into() };
-            let (status, body, _, _) = respond(&r, &site);
+            let (status, body, _, _) = respond(&r, &site, ip, Instant::now());
             (status, String::from_utf8(body).unwrap())
         };
         assert_eq!(call("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=pw"), ("200 OK", "FTiy\n4\n0,0,0,0\n0\n".into()));
@@ -316,6 +396,31 @@ mod tests {
         assert_eq!(call("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=pw").1, "FTiy\n4\n2.,6,19,18\n0\n");
         assert_eq!(call("/TheEndlessForest/register/nope.php").0, "404 Not Found");
         assert_eq!(call("/TheEndlessForest/patches/server_ip.txt").1, "10.0.0.5");
+        // successful logins issued claimable symbol tokens
+        assert!(site.tokens.take(Instant::now(), b"FTiy"));
+    }
+
+    #[test]
+    fn brute_force_and_registration_limits() {
+        let site = Site::new(std::env::temp_dir(), Some(Arc::new(Mutex::new(Accounts::in_memory().unwrap()))), true, None);
+        site.accounts.as_ref().unwrap().lock().unwrap().create("Deer", "right", Some("FTiy")).unwrap();
+        let now = Instant::now();
+        let call = |t: &str, ip: &str| {
+            let r = Request { method: "GET".into(), target: t.into(), keep_alive: true, host: "h".into() };
+            String::from_utf8(respond(&r, &site, ip.parse().unwrap(), now).1).unwrap()
+        };
+        for _ in 0..crate::guard::limits::FAILS_PER_IP {
+            assert_eq!(call("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=guess", "203.0.113.1"), "Wrong password.\n");
+        }
+        // locked: even the right password is refused now (from anywhere, for this name)
+        assert_eq!(call("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=right", "198.51.100.7"), "Wrong password.\n");
+        // auto-registration: 3 accounts per address per hour
+        for i in 0..crate::guard::limits::REGS_PER_IP {
+            assert!(call(&format!("/TheEndlessForest/register/logingetdata.php?name=New{i}&pass=pw"), "198.51.100.8").ends_with("\n0\n"));
+        }
+        assert_eq!(call("/TheEndlessForest/register/logingetdata.php?name=New9&pass=pw", "198.51.100.8"), "Please register.\n");
+        // a path with a password that is not an endpoint is not echoed anywhere
+        assert_eq!(redact("/x/nope.php?pass=hunter2"), "/x/nope.php?pass=***");
     }
 
     #[test]

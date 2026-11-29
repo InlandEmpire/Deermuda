@@ -4,5 +4,12 @@ serve
 docker-data
 logs
 *.sqlite
+*.sqlite-*
+*.log
 tef.toml
 .git
+.claude
+.vscode
+.idea
+tools/dptest/*.exe
+tools/dptest/*.obj

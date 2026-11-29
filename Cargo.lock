@@ -418,25 +418,25 @@ dependencies = [
 
 [[package]]
 name = "tef-capture"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "tef-cgr"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tef-proto",
 ]
 
 [[package]]
 name = "tef-proto"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "tef-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rusqlite",
  "serde",

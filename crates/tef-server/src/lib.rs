@@ -5,7 +5,11 @@
 //! * [`server`]: both glued together, sans-IO.
 //! * [`http`]: the plain-HTTP bootstrap files.
 //! * [`run`]: sockets + event loop.
+//! * [`guard`]: abuse limits for the internet-facing side.
 
+#![forbid(unsafe_code)]
+
+pub mod guard;
 pub mod config;
 pub mod dplay;
 pub mod http;

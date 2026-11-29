@@ -6,6 +6,8 @@
 //!
 //! Every decoder takes untrusted bytes and returns `Result`; none of them panic on malformed input.
 
+#![forbid(unsafe_code)]
+
 pub mod dpl8;
 mod guid;
 pub mod q3d;

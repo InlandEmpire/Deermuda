@@ -1,4 +1,4 @@
-﻿# tef-emulator
+# tef-emulator
 
 A server emulator for **The Endless Forest 3** (v3.41, Tale of Tales, 2012), so the original, unmodified client can
 play online again: on one machine, on a LAN, or (eventually) on a small hosted server.
@@ -10,7 +10,7 @@ play online again: on one machine, on a LAN, or (eventually) on a small hosted s
 > This is an independent, unofficial fan project for preservation and interoperability. It is **not affiliated with
 > or endorsed by Tale of Tales**. It contains no game files or assets; you need your own installed copy of the game.
 
-**Status: 0.2.0, early.** With the real client against this server, it has been verified that:
+**Status: 0.3.0, early.** With the real client against this server, it has been verified that:
 - the client boots (the HTTP bootstrap files are served locally) and connects (DirectPlay 8),
 - you can play as a guest, or log in (local accounts, created on first login by default),
 - two clients on the same PC see each other and move in real time,
@@ -56,7 +56,10 @@ login unless `auto_register = false`). When you are done: Ctrl+C in the server, 
 
 More in [docs/SETUP.md](docs/SETUP.md): configuration (`tef.example.toml`), the server console (`who`, `kick`,
 `world`, `account ...`), admin accounts (`tef-server account admin <name> on`, console/CLI only), logging.
-Docker: [docs/DOCKER.md](docs/DOCKER.md) (written, not yet tested).
+Docker / running it on the internet: [docs/DOCKER.md](docs/DOCKER.md) (written, the image not yet built) and
+[docs/SECURITY.md](docs/SECURITY.md) (what is protected, what is not: the game sends passwords in plain text, so
+players should use a password they use nowhere else). Clients are pointed at a server with tef-modder, a
+separate project.
 
 ## Repository layout
 | Path | What |

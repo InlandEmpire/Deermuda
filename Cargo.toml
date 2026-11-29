@@ -1,10 +1,10 @@
-﻿[workspace]
+[workspace]
 resolver = "2"
 members = ["crates/tef-proto", "crates/tef-cgr", "crates/tef-server", "crates/tef-capture"]
 
 [workspace.package]
 edition = "2021"
-version = "0.2.0"
+version = "0.3.0"
 license = "GPL-3.0-only"
 publish = false
 

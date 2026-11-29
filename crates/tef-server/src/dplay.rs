@@ -28,7 +28,17 @@ const KEEPALIVE_AFTER: Duration = Duration::from_secs(20);
 const DELAYED_ACK: Duration = Duration::from_millis(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_MESSAGE: usize = 4 << 20;
+/// Largest reassembled message (the game's are a few KB; large packages arrive as separate chunks).
+const MAX_MESSAGE: usize = 1 << 20;
+/// Enum queries answered per source IP per window, and in total per second (the client sends ~5 when it starts;
+/// the limits keep the server from being used to reflect traffic at a spoofed address).
+const ENUM_PER_IP: u32 = 10;
+const ENUM_IP_WINDOW: Duration = Duration::from_secs(10);
+const ENUM_PER_SECOND: u32 = 50;
+/// Remembered enum sources before the table is reset.
+const ENUM_TABLE_MAX: usize = 4096;
+/// DirectPlay player names longer than this are cut (they only show up in logs and the name table).
+const MAX_NAME: usize = 64;
 const DNET_VERSION: u32 = 7;
 
 #[derive(Debug, Clone)]
@@ -36,12 +46,18 @@ pub struct HostConfig {
     pub app_guid: Guid,
     pub session_name: String,
     pub host_player_name: String,
-    /// 0 = unlimited (what the TEF server advertised).
+    /// Advertised in enum responses; 0 = unlimited (what the TEF server advertised).
     pub max_players: u32,
     /// `DPN_APPLICATION_DESC.dwFlags` advertised (1 = client/server, as the TEF server did).
     pub app_flags: u32,
     /// Log every frame.
     pub dump: bool,
+    /// Sessions (connected or connecting) at most; further CONNECTs are ignored. 0 = unlimited.
+    pub max_sessions: usize,
+    /// Sessions from one IP address at most (several players behind one router share an IP). 0 = unlimited.
+    pub max_per_ip: usize,
+    /// Half-open handshakes at most (CONNECT seen, not yet a player).
+    pub max_handshakes: usize,
 }
 
 impl Default for HostConfig {
@@ -53,6 +69,9 @@ impl Default for HostConfig {
             max_players: 0,
             app_flags: 1,
             dump: false,
+            max_sessions: 60,
+            max_per_ip: 8,
+            max_handshakes: 32,
         }
     }
 }
@@ -392,6 +411,11 @@ pub struct Host {
     server_dpnid: u32,
     next_index: u32,
     nametable_version: u32,
+    /// Enum rate limiting: per source IP (window start, count) and the global per-second count.
+    enum_by_ip: HashMap<std::net::IpAddr, (Instant, u32)>,
+    enum_second: (Instant, u32),
+    /// Refused CONNECTs (logged once in a while).
+    refused: u64,
 }
 
 impl Host {
@@ -406,7 +430,51 @@ impl Host {
             server_dpnid: dpnid(2, 1),
             next_index: 2,
             nametable_version: 2,
+            enum_by_ip: HashMap::new(),
+            enum_second: (now, 0),
+            refused: 0,
         }
+    }
+
+    /// May we answer an enum query from `ip` now?
+    fn enum_allowed(&mut self, now: Instant, ip: std::net::IpAddr) -> bool {
+        if now.duration_since(self.enum_second.0) >= Duration::from_secs(1) {
+            self.enum_second = (now, 0);
+        }
+        if self.enum_second.1 >= ENUM_PER_SECOND {
+            return false;
+        }
+        if self.enum_by_ip.len() >= ENUM_TABLE_MAX {
+            self.enum_by_ip.retain(|_, (t, _)| now.duration_since(*t) < ENUM_IP_WINDOW);
+            if self.enum_by_ip.len() >= ENUM_TABLE_MAX {
+                self.enum_by_ip.clear();
+            }
+        }
+        let e = self.enum_by_ip.entry(ip).or_insert((now, 0));
+        if now.duration_since(e.0) >= ENUM_IP_WINDOW {
+            *e = (now, 0);
+        }
+        if e.1 >= ENUM_PER_IP {
+            return false;
+        }
+        e.1 += 1;
+        self.enum_second.1 += 1;
+        true
+    }
+
+    /// May a new session from `from` start?
+    fn connect_allowed(&mut self, from: SocketAddr) -> Result<(), &'static str> {
+        let c = &self.cfg;
+        if c.max_sessions > 0 && self.sessions.len() >= c.max_sessions {
+            return Err("server full");
+        }
+        if c.max_per_ip > 0 && self.sessions.keys().filter(|a| a.ip() == from.ip()).count() >= c.max_per_ip {
+            return Err("too many sessions from this address");
+        }
+        if self.sessions.values().filter(|s| s.phase == Phase::Handshake).count() >= c.max_handshakes {
+            return Err("too many connections in progress");
+        }
+        Ok(())
     }
 
     pub fn server_dpnid(&self) -> u32 {
@@ -500,6 +568,10 @@ impl Host {
                     debug!(peer = %from, "enum query for another application; ignored");
                     return;
                 }
+                if !self.enum_allowed(now, from.ip()) {
+                    debug!(peer = %from, "enum query rate-limited");
+                    return;
+                }
                 let resp = EnumPacket::Response(EnumResponse {
                     enum_payload: q.enum_payload,
                     reply_data: vec![],
@@ -565,8 +637,11 @@ impl Host {
                     }
                 }
                 if !self.sessions.contains_key(&from) {
-                    if self.cfg.max_players > 0 && self.sessions.len() as u32 >= self.cfg.max_players {
-                        warn!(peer = %from, "session full; ignoring CONNECT");
+                    if let Err(why) = self.connect_allowed(from) {
+                        self.refused += 1;
+                        if self.refused.is_power_of_two() {
+                            warn!(peer = %from, refused = self.refused, "ignoring CONNECT: {why}");
+                        }
                         return;
                     }
                     if c.version >> 16 != 1 {
@@ -683,7 +758,7 @@ impl Host {
         let msg = match CoreMsg::decode(data) {
             Ok(m) => m,
             Err(e) => {
-                warn!(peer = %from, "bad DirectPlay core message ({e}): {}", hex(data));
+                debug!(peer = %from, "bad DirectPlay core message ({e}): {}", hex(&data[..data.len().min(64)]));
                 return;
             }
         };
@@ -730,7 +805,7 @@ impl Host {
         let players = self.player_count() as u32;
         let s = self.sessions.get_mut(&from).unwrap();
         s.dpnid = id;
-        s.name = p.name.clone();
+        s.name = p.name.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
         s.core = CorePhase::WaitAck;
         let info = CoreMsg::SendConnectInfo(SendConnectInfo {
             app_flags: self.cfg.app_flags,

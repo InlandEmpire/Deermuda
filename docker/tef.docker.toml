@@ -1,27 +1,29 @@
 # tef-server configuration inside the container (copied to /etc/tef/tef.toml). Paths refer to the container.
-# Override the address clients connect to with the TEF_SERVER_IP environment variable (compose.yaml).
+# Override the address in server_ip.txt with the TEF_SERVER_IP environment variable (compose.yaml).
 
 [server]
 session_name = "tef-emulator"
 host_player_name = "tef-server"
 dump = false
 dump_messages = false
-log_file = "/data/logs/tef-server.log"
+# empty = log to stdout only (Docker keeps and rotates it: `docker logs tef-server`)
+log_file = ""
 
 [udp]
 bind = "0.0.0.0"
 port = 25857
-# Docker's port forwarding hides the client's real address, so "this machine only" can't be checked in here.
-# Restrict access with the host firewall / the published ports instead.
+# Players come from anywhere. Docker's default port publishing keeps their real address (needed for the
+# per-address limits); check `docker logs` shows real client IPs and not only 172.x.x.x.
 allow_lan = true
+# game sessions from one address (several players behind one home router share an address)
+max_per_ip = 8
 
 [http]
 enabled = true
 bind = "0.0.0.0:8080"
-# Must contain TheEndlessForest/patches/WebInterface3.4.cgr, WebBasedObjects3.4.cgr, News.cgr and
-# register/ticket.txt (tools\setup-serve.ps1 -Dest docker-data\serve).
+# Optional: bootstrap files for unpatched / online-mode clients (tools\setup-serve.ps1 -Dest docker-data\serve,
+# or `tef-modder-cli export-serve`). Patched clients with local copies only use the login endpoints.
 root = "/data/serve"
-# What patches/server_ip.txt answers: the address of the Docker host as the game clients see it.
 server_ip = ""
 
 [q3d]
@@ -32,8 +34,13 @@ slots = 63
 [accounts]
 enabled = true
 db = "/data/tef-accounts.sqlite"
+# Anyone who can reach the server may create an account by logging in with a new name (limited per address
+# and per hour). Set false to only allow accounts made with `account add` in the console.
 auto_register = true
 
 [game]
-# The game install mounted read-only (only engine/network/Common/networkValues.cgr is read).
-dir = "/game"
+# Only engine/network/Common/networkValues.cgr is read: copy that one file from your game install to
+# docker-data/game/engine/network/Common/networkValues.cgr (no other game files are needed).
+dir = "/data/game"
+# Refuse to start without it: it is what lets the server check which player may write which variable.
+require_tables = true

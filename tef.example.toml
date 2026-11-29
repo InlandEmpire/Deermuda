@@ -1,4 +1,4 @@
-﻿# tef-server configuration. Copy to tef.toml (all keys optional; these are the defaults).
+# tef-server configuration. Copy to tef.toml (all keys optional; these are the defaults).
 
 [server]
 session_name = "tef-emulator"
@@ -12,6 +12,9 @@ dump = false
 bind = "0.0.0.0"
 port = 25857
 allow_lan = false
+
+# Game sessions from one IP address at most (players behind one router share an address).
+max_per_ip = 8
 
 [http]
 enabled = true
@@ -40,3 +43,12 @@ auto_register = true
 [game]
 # Read-only: the server reads the network variable table from engine\network\Common\networkValues.cgr.
 dir = 'C:\Program Files (x86)\Tale of Tales\The Endless Forest 3'
+
+# Refuse to start without networkValues.cgr (needed to check client writes). Set true on public servers.
+require_tables = false
+
+[author]
+# Where the two author deer stand while the twin gods or the god sphere are in use: [x, y, z]. When unset, the
+# server uses the spot where the most recently joined player first appeared (the game puts a returning player
+# back where they last quit, so that is `where players log in`).
+# spawn = [150.0, 0.0, -60.0]

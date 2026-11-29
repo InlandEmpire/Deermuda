@@ -1,4 +1,4 @@
-﻿//! Reimplementation of the Quest3D Network Manage *server* (`DX8_Server` in channel DLL
+//! Reimplementation of the Quest3D Network Manage *server* (`DX8_Server` in channel DLL
 //! 11737E4A-A69C-4946-9D48-E560F3F29A7B), sans-IO. It is a generic shared-variable relay:
 //! * clients register item GUIDs (type 0) and get 1-based ids in first-registration order (type 2), plus the
 //!   item's last known value (type 3) if the server has one;
@@ -57,6 +57,8 @@ struct ItemData {
     large_guid: Guid,
     server_only: bool,
     chunks: Vec<Vec<u8>>,
+    /// Slot that uploaded the large package (its bytes are released when that player leaves).
+    large_from: Option<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -80,6 +82,40 @@ struct Player {
     registered: std::collections::HashSet<u16>,
     /// Its first real deer position has been seen (its spawn point).
     spawn_seen: bool,
+    /// Registrations of GUIDs that are not in the game's network variable table (budgeted).
+    unknown_registrations: usize,
+    /// Bytes this player has stored in large packages.
+    large_bytes: usize,
+    /// Rejected writes (logged once in a while, not per message).
+    rejected: u64,
+}
+
+/// Abuse limits. A real 3.41 client registers ~880 known variables and 1 unknown one, uses 2-3 groups, and sends
+/// small values; these leave plenty of room for that and stop a modified client from exhausting the server.
+pub mod limits {
+    /// GUIDs outside networkValues.cgr one player may register (when the table is loaded).
+    pub const UNKNOWN_ITEMS_PER_PLAYER: usize = 256;
+    /// Registrations per player when the table is not loaded (everything is "unknown" then).
+    pub const ITEMS_PER_PLAYER_UNCHECKED: usize = 8192;
+    /// Distinct network group names.
+    pub const MAX_GROUPS: usize = 64;
+    pub const MAX_GROUP_NAME: usize = 64;
+    /// One item value (a matrix is 64 bytes, texts are short).
+    pub const MAX_VALUE: usize = 16 * 1024;
+    /// Large packages: per player and for the whole server.
+    pub const LARGE_PER_PLAYER: usize = 2 << 20;
+    pub const LARGE_TOTAL: usize = 32 << 20;
+}
+
+/// What a client may do with a variable.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Access {
+    /// Not allowed (server-owned, another player's, ...).
+    Deny(&'static str),
+    /// Store it (the server reads it) but don't send it to other players (login details).
+    Private,
+    /// Store and relay to everyone else.
+    Relay,
 }
 
 #[derive(Debug, Clone)]
@@ -236,6 +272,12 @@ pub struct Q3dServer {
     player_vars: HashMap<(String, u32), Guid>,
     /// `Deer matrix` GUID -> slot, to notice where a player first appears.
     deer_rows: HashMap<Guid, usize>,
+    /// Every PlayerData GUID -> (column, row): who may write it.
+    player_rows: HashMap<Guid, (String, usize)>,
+    /// Decides whether a `ClientBasedLogin` symbol may be published (a matching web login happened). None = trust.
+    symbol_check: Option<std::sync::Arc<dyn Fn(&[u8]) -> bool + std::marker::Send + Sync>>,
+    /// Bytes held in large packages.
+    large_total: usize,
     /// Where the most recently joined player first appeared: (slot, deer matrix).
     last_spawn: Option<(usize, Vec<u8>)>,
     world_changes: Vec<(Guid, Vec<u8>)>,
@@ -261,6 +303,9 @@ impl Q3dServer {
             virtual_active: Default::default(),
             player_vars: HashMap::new(),
             deer_rows: HashMap::new(),
+            player_rows: HashMap::new(),
+            symbol_check: None,
+            large_total: 0,
             last_spawn: None,
             world_changes: Vec::new(),
             server_dpnid,
@@ -375,7 +420,56 @@ impl Q3dServer {
     /// PlayerData variables by (column, row), e.g. ("Deer matrix", slot).
     pub fn set_player_vars(&mut self, vars: HashMap<(String, u32), Guid>) {
         self.deer_rows = vars.iter().filter(|((c, _), _)| c == "Deer matrix").map(|((_, r), g)| (*g, *r as usize)).collect();
+        self.player_rows = vars.iter().map(|((c, r), g)| (*g, (c.clone(), *r as usize))).collect();
         self.player_vars = vars;
+    }
+
+    /// Only publish a client-claimed login symbol if `check(symbol)` says a web login produced it.
+    pub fn set_symbol_check(&mut self, check: std::sync::Arc<dyn Fn(&[u8]) -> bool + std::marker::Send + Sync>) {
+        self.symbol_check = Some(check);
+    }
+
+    /// The game's variable table is loaded, so writes can be checked.
+    fn checking(&self) -> bool {
+        !self.player_rows.is_empty() || !self.world.is_empty()
+    }
+
+    /// May the player in `slot` write `guid` (and with `value`, if given)?
+    fn access(&self, slot: Option<usize>, guid: Option<Guid>, value: Option<&[u8]>) -> Access {
+        if !self.checking() {
+            return Access::Relay;
+        }
+        let Some(guid) = guid else { return Access::Deny("unregistered item") };
+        if self.world.contains_key(&guid) {
+            return Access::Deny("server-owned variable");
+        }
+        if let Some((col, row)) = self.player_rows.get(&guid) {
+            if Some(*row) != slot {
+                return Access::Deny("another player's variable");
+            }
+            match col.as_str() {
+                // published by the server after a login; a client may only reset its own to the guest value
+                "symbol text" => {
+                    return match value {
+                        Some(v) if v.split(|&c| c == 0).next() == Some(&b"no symbol"[..]) => Access::Relay,
+                        Some(_) => Access::Deny("symbol text is set by the server"),
+                        None => Access::Relay,
+                    }
+                }
+                // the server reads these; other players have no business seeing account names
+                "login text" | "password text" | "Login Request Signal" => return Access::Private,
+                _ => {}
+            }
+        }
+        Access::Relay
+    }
+
+    fn reject(&mut self, slot: Option<usize>, why: &str) {
+        let Some(p) = slot.and_then(|s| self.slots.get_mut(s)).and_then(|p| p.as_mut()) else { return };
+        p.rejected += 1;
+        if p.rejected.is_power_of_two() {
+            warn!(slot, rejected = p.rejected, "ignored a client write: {why}");
+        }
     }
 
     pub fn player_var(&self, column: &str, slot: usize) -> Option<Guid> {
@@ -499,7 +593,7 @@ impl Q3dServer {
         let slot = match self.slot_of(dpnid) {
             Some(s) => s,
             None => {
-                let p = Player { dpnid, name: name.to_string(), groups: HashMap::new(), large_pending: Vec::new(), account: None, symbol: None, registered: Default::default(), spawn_seen: false };
+                let p = Player { dpnid, name: name.to_string(), groups: HashMap::new(), large_pending: Vec::new(), account: None, symbol: None, registered: Default::default(), spawn_seen: false, unknown_registrations: 0, large_bytes: 0, rejected: 0 };
                 // Slot 0 is the server's own (LoadOtherPlayers.cgr only draws players with `A!=0 & A!=B`, and the
                 // world variables live at row "Server ID" 0). Never give it to a client.
                 if self.slots.is_empty() {
@@ -540,9 +634,14 @@ impl Q3dServer {
     pub fn player_left(&mut self, dpnid: u32) {
         let Some(slot) = self.slot_of(dpnid) else { return };
         self.slots[slot] = None;
-        let owned: Vec<u16> = self.data.iter().filter(|(_, d)| d.owner == Some(slot as u32)).map(|(id, _)| *id).collect();
+        let owned: Vec<u16> = self.data.iter().filter(|(_, d)| d.owner == Some(slot as u32) || d.large_from == Some(slot)).map(|(id, _)| *id).collect();
         for id in &owned {
-            self.data.remove(id);
+            if let Some(d) = self.data.remove(id) {
+                self.large_total = self.large_total.saturating_sub(d.chunks.iter().map(|c| c.len()).sum());
+            }
+        }
+        for p in self.slots.iter_mut().flatten() {
+            p.large_pending.retain(|(i, _)| !owned.contains(i));
         }
         // forget the slot's logged-in symbol so late joiners don't see it on the next occupant
         if let Some(id) = self.login.as_ref().and_then(|lv| lv.symbol_by_row.get(&(slot as u32))).and_then(|g| self.item_index.get(g)).copied() {
@@ -584,6 +683,18 @@ impl Q3dServer {
     fn handle(&mut self, from: u32, msg: ClientMsg) {
         match msg {
             ClientMsg::RequestItemId { guid } => {
+                // budget: GUIDs the game doesn't know about (a modified client could fill the 65535-item table)
+                let known = self.world.contains_key(&guid) || self.player_rows.contains_key(&guid);
+                let from_slot = self.slot_of(from);
+                if !known && !self.item_index.contains_key(&guid) {
+                    let cap = if self.checking() { limits::UNKNOWN_ITEMS_PER_PLAYER } else { limits::ITEMS_PER_PLAYER_UNCHECKED };
+                    let Some(p) = from_slot.and_then(|s| self.slots.get_mut(s)).and_then(|p| p.as_mut()) else { return };
+                    if p.unknown_registrations >= cap {
+                        self.reject(from_slot, "too many unknown item registrations");
+                        return;
+                    }
+                    p.unknown_registrations += 1;
+                }
                 // CreateItemGuid
                 let id = if let Some(&id) = self.item_index.get(&guid) {
                     self.send(from, ServerMsg::ItemId { guid, item: id }, true);
@@ -609,6 +720,13 @@ impl Q3dServer {
                 }
             }
             ClientMsg::ItemControl { owner, item, raw } => {
+                // a player may only claim items for itself, and only ones it may write
+                let from_slot = self.slot_of(from);
+                let guid = item.checked_sub(1).and_then(|i| self.items.get(i as usize)).copied();
+                if self.checking() && (Some(owner as usize) != from_slot || matches!(self.access(from_slot, guid, None), Access::Deny(_))) {
+                    self.reject(from_slot, "item control claim");
+                    return;
+                }
                 let d = self.item_mut(item);
                 if d.owner != Some(owner) {
                     d.owner = Some(owner);
@@ -624,6 +742,11 @@ impl Q3dServer {
                 let name: Vec<u8> = name.iter().copied().take_while(|&c| c != 0).collect();
                 let idx = match self.groups.iter().position(|g| g.name.eq_ignore_ascii_case(&name)) {
                     Some(i) => i,
+                    None if self.groups.len() >= limits::MAX_GROUPS || name.len() > limits::MAX_GROUP_NAME => {
+                        let s = self.slot_of(from);
+                        self.reject(s, "too many / too long group names");
+                        return;
+                    }
                     None => {
                         self.groups.push(GroupName { name: name.clone(), guaranteed: false });
                         debug!(group = %String::from_utf8_lossy(&name), index = self.groups.len() - 1, "new group");
@@ -642,6 +765,18 @@ impl Q3dServer {
             ClientMsg::Ping => {}
             ClientMsg::LargeBegin { guid, item, server_only } => {
                 // ConfirmLargeNetworkPackage
+                let from_slot = self.slot_of(from);
+                let item_guid = item.checked_sub(1).and_then(|i| self.items.get(i as usize)).copied();
+                if self.checking() && (item_guid.is_none() || matches!(self.access(from_slot, item_guid, None), Access::Deny(_))) {
+                    self.reject(from_slot, "large package for an item it may not write");
+                    return;
+                }
+                // a new package replaces the old one: release its bytes
+                let old: usize = self.data.get(&item).map(|d| d.chunks.iter().map(|c| c.len()).sum()).unwrap_or(0);
+                self.large_total = self.large_total.saturating_sub(old);
+                if let Some(p) = from_slot.and_then(|s| self.slots.get_mut(s)).and_then(|p| p.as_mut()) {
+                    p.large_bytes = p.large_bytes.saturating_sub(old);
+                }
                 let d = self.item_mut(item);
                 d.server_only = server_only;
                 d.large_guid = guid;
@@ -651,11 +786,23 @@ impl Q3dServer {
             ClientMsg::LargeChunk(c, raw) => {
                 // ProcessLargeNetworkPackage
                 let server_dpnid = self.server_dpnid;
-                let d = self.data.entry(c.item).or_default();
-                if d.large_guid != c.guid {
-                    warn!(item = c.item, "large package chunk with unexpected guid; ignored");
+                let from_slot = self.slot_of(from);
+                let mine = from_slot.and_then(|s| self.slots.get(s)).and_then(|p| p.as_ref()).map(|p| p.large_bytes).unwrap_or(0);
+                if mine + raw.len() > limits::LARGE_PER_PLAYER || self.large_total + raw.len() > limits::LARGE_TOTAL {
+                    self.reject(from_slot, "large package over the size limit");
                     return;
                 }
+                let d = self.data.entry(c.item).or_default();
+                if d.large_guid != c.guid {
+                    debug!(item = c.item, "large package chunk with unexpected guid; ignored");
+                    return;
+                }
+                self.large_total += raw.len();
+                if let Some(p) = from_slot.and_then(|s| self.slots.get_mut(s)).and_then(|p| p.as_mut()) {
+                    p.large_bytes += raw.len();
+                }
+                let d = self.data.entry(c.item).or_default();
+                d.large_from = from_slot;
                 d.large = true;
                 d.chunks.push(raw);
                 let idx = d.chunks.len() - 1;
@@ -676,12 +823,38 @@ impl Q3dServer {
 
     /// `ProcessGroupMessage`
     fn group_data(&mut self, from: u32, g: GroupData) {
+        let from_slot = self.slot_of(from);
+        if from_slot.is_none() {
+            return;
+        }
+        if g.group as usize >= limits::MAX_GROUPS {
+            self.reject(from_slot, "group number out of range");
+            return;
+        }
         for (id, value) in g.entries {
+            let guid = id.checked_sub(1).and_then(|i| self.items.get(i as usize)).copied();
+            if value.len() > limits::MAX_VALUE {
+                self.reject(from_slot, "value too large");
+                continue;
+            }
+            let access = self.access(from_slot, guid, Some(&value));
+            if let Access::Deny(why) = access {
+                self.reject(from_slot, why);
+                continue;
+            }
             if let Some(lv) = &self.login {
-                let guid = id.checked_sub(1).and_then(|i| self.items.get(i as usize)).copied();
                 if let Some(row) = guid.and_then(|g| lv.password_rows.get(&g)).copied() {
                     if let Some(sym) = client_based_login(&value) {
-                        self.publish_symbol(row, &sym);
+                        // a real symbol (4 letters) must come from a web login; other texts (guest replies) can't
+                        // impersonate anyone
+                        let s: &[u8] = sym.strip_suffix(b"\r").unwrap_or(&sym);
+                        let looks_like_symbol = (4..=5).contains(&sym.len()) && s.len() == 4 && s.iter().all(|c| c.is_ascii_alphabetic());
+                        let ok = !looks_like_symbol || self.symbol_check.as_ref().is_none_or(|check| check(s));
+                        if ok {
+                            self.publish_symbol(row, &sym);
+                        } else {
+                            warn!(slot = row, symbol = %String::from_utf8_lossy(s), "login symbol without a matching web login; not published");
+                        }
                     }
                 } else if let Some(row) = guid.and_then(|g| lv.login_rows.get(&g)).copied() {
                     let name = String::from_utf8_lossy(value.split(|&c| c == 0).next().unwrap_or(&[])).into_owned();
@@ -691,13 +864,13 @@ impl Q3dServer {
                     }
                 }
             }
-            if let Some(guid) = id.checked_sub(1).and_then(|i| self.items.get(i as usize)).copied() {
+            if let Some(guid) = guid {
+                // (only without the variable table; with it, world variables are server-owned)
                 if self.world.contains_key(&guid) {
                     self.world_changes.push((guid, value.clone()));
                 }
                 // a player's first real position after joining = where players spawn (author deer go there)
                 if let Some(&row) = self.deer_rows.get(&guid) {
-                    let from_slot = self.slot_of(from);
                     if from_slot == Some(row) && plausible_position(&value) {
                         if let Some(p) = self.slots.get_mut(row).and_then(|p| p.as_mut()) {
                             if !p.spawn_seen {
@@ -711,6 +884,9 @@ impl Q3dServer {
                 }
             }
             self.item_mut(id).data = value;
+            if access == Access::Private {
+                continue;
+            }
             for p in self.slots.iter_mut().flatten() {
                 if p.dpnid == from {
                     continue;
@@ -723,8 +899,20 @@ impl Q3dServer {
         }
     }
 
+    /// Login details of another player's row: never sent to anyone else.
+    fn private_to_other(&self, to: u32, id: u16) -> bool {
+        let Some(guid) = id.checked_sub(1).and_then(|i| self.items.get(i as usize)) else { return false };
+        match self.player_rows.get(guid) {
+            Some((col, row)) => matches!(col.as_str(), "login text" | "password text" | "Login Request Signal") && Some(*row) != self.slot_of(to),
+            None => false,
+        }
+    }
+
     /// `SendPlayerDataStateUpdate`: current state of one item for one player.
     fn send_item_state(&mut self, to: u32, id: u16) {
+        if self.private_to_other(to, id) {
+            return;
+        }
         let Some(d) = self.data.get(&id) else { return };
         if !d.large {
             let data = d.data.clone();
@@ -1027,14 +1215,100 @@ mod tests {
         s.tick(0.0, |_| true);
         assert!(msgs(&s.take_output()).iter().any(|(d, m)| *d == 0xA && matches!(m, ServerMsg::GroupData(g) if g.entries == vec![(id, v.clone())])));
         assert_eq!(s.take_world_changes(), vec![(graves, v.clone())]);
-        // a client writing it is recorded too
+        // a client may not write server-owned variables: ignored, not relayed, not recorded
+        s.player_joined(0xB, "b");
+        s.take_output();
         s.receive(0xA, &ClientMsg::GroupData(GroupData { group: 0, entries: vec![(id, b"c\0".to_vec())] }).encode());
-        assert_eq!(s.take_world_changes(), vec![(graves, b"c\0".to_vec())]);
-        assert_eq!(s.value_of(&graves), Some(&b"c\0"[..]));
+        s.tick(1.0, |_| true);
+        assert!(s.take_world_changes().is_empty());
+        assert_eq!(s.value_of(&graves), Some(&v[..]));
+        assert!(!msgs(&s.take_output()).iter().any(|(d, m)| *d == 0xB && matches!(m, ServerMsg::GroupData(_))));
         // value codecs
         assert_eq!(ValueKind::Value.display(&ValueKind::Value.encode("2").unwrap()), "2");
         assert!(ValueKind::Matrix.encode("1 2 3").is_err());
         assert_eq!(ValueKind::Matrix.encode(&["0"; 16].join(",")).unwrap().len(), 64);
+    }
+
+    #[test]
+    fn clients_only_write_their_own_rows() {
+        let mut s = Q3dServer::new(Q3dConfig::default(), 1);
+        let (deer1, deer2, login1, pw1, sym1) = (g(50), g(51), g(52), g(53), g(54));
+        let vars: HashMap<(String, u32), Guid> = [
+            (("Deer matrix".to_string(), 1), deer1),
+            (("Deer matrix".to_string(), 2), deer2),
+            (("login text".to_string(), 1), login1),
+            (("password text".to_string(), 1), pw1),
+            (("symbol text".to_string(), 1), sym1),
+        ]
+        .into_iter()
+        .collect();
+        s.set_player_vars(vars);
+        s.set_login_vars(LoginVars::new([("password text", 1, pw1, "LoginDetails"), ("symbol text", 1, sym1, "Default"), ("login text", 1, login1, "LoginDetails")]).unwrap());
+        // only symbols that a web login produced may be published
+        s.set_symbol_check(std::sync::Arc::new(|sym: &[u8]| sym == b"GooD"));
+        s.player_joined(0xA, "a"); // slot 1
+        s.player_joined(0xB, "b"); // slot 2
+        let mut reg = Vec::new();
+        for x in [deer1, deer2, login1, pw1, sym1] {
+            reg.extend(ClientMsg::RequestItemId { guid: x }.encode());
+        }
+        s.receive(0xA, &reg);
+        s.receive(0xB, &reg);
+        s.take_output();
+        let ids: HashMap<Guid, u16> = s.item_index.clone();
+        let write = |s: &mut Q3dServer, from: u32, item: u16, v: &[u8]| s.receive(from, &ClientMsg::GroupData(GroupData { group: 0, entries: vec![(item, v.to_vec())] }).encode());
+        let to_b = |s: &mut Q3dServer| -> Vec<(u16, Vec<u8>)> {
+            s.tick(1.0, |_| true);
+            msgs(&s.take_output()).into_iter().filter_map(|(d, m)| if let (0xB, ServerMsg::GroupData(g)) = (d, m) { Some(g.entries) } else { None }).flatten().collect()
+        };
+        // own deer: relayed; another player's deer: refused
+        write(&mut s, 0xA, ids[&deer1], &[1; 64]);
+        assert_eq!(to_b(&mut s), vec![(ids[&deer1], vec![1; 64])]);
+        write(&mut s, 0xA, ids[&deer2], &[2; 64]);
+        assert!(to_b(&mut s).is_empty());
+        assert_eq!(s.value_of(&deer2), None);
+        // login details: read by the server, never relayed, not sent to late joiners
+        write(&mut s, 0xA, ids[&login1], b"Deer\0");
+        assert!(to_b(&mut s).is_empty());
+        assert_eq!(s.who()[0].3.as_deref(), Some("Deer"));
+        s.receive(0xB, &ClientMsg::RequestItemId { guid: login1 }.encode());
+        assert!(!msgs(&s.take_output()).iter().any(|(_, m)| matches!(m, ServerMsg::ItemData { .. })));
+        // a claimed symbol without a web login is not published; a real one is
+        write(&mut s, 0xA, ids[&pw1], b"ClientBasedLogin\r\nFake\0");
+        assert!(to_b(&mut s).is_empty());
+        write(&mut s, 0xA, ids[&pw1], b"ClientBasedLogin\r\nGooD\0");
+        assert_eq!(to_b(&mut s), vec![(ids[&sym1], b"GooD\0".to_vec())]);
+        // the client may not set its symbol itself, except back to the guest value
+        write(&mut s, 0xA, ids[&sym1], b"Evil\0");
+        assert!(to_b(&mut s).is_empty());
+        write(&mut s, 0xA, ids[&sym1], b"no symbol\0");
+        assert_eq!(to_b(&mut s), vec![(ids[&sym1], b"no symbol\0".to_vec())]);
+        // ownership claims: only for itself, only its own variables
+        let ctl = |o: u32, i: u16| {
+            let mut raw = o.to_le_bytes().to_vec();
+            raw.extend(i.to_le_bytes());
+            ClientMsg::ItemControl { owner: o, item: i, raw }.encode()
+        };
+        s.receive(0xA, &ctl(2, ids[&deer2]));
+        s.receive(0xA, &ctl(1, ids[&deer2]));
+        assert!(!msgs(&s.take_output()).iter().any(|(_, m)| matches!(m, ServerMsg::ItemControl { .. })));
+        s.receive(0xA, &ctl(1, ids[&deer1]));
+        assert!(msgs(&s.take_output()).iter().any(|(_, m)| matches!(m, ServerMsg::ItemControl { owner: 1, .. })));
+        // unknown GUIDs are budgeted per player
+        let mut m = Vec::new();
+        for i in 0..(limits::UNKNOWN_ITEMS_PER_PLAYER as u32 + 50) {
+            let mut b = [0u8; 16];
+            b[..4].copy_from_slice(&(1_000_000 + i).to_le_bytes());
+            m.extend(ClientMsg::RequestItemId { guid: Guid(b) }.encode());
+        }
+        let before = s.item_count();
+        s.receive(0xA, &m);
+        assert_eq!(s.item_count() - before, limits::UNKNOWN_ITEMS_PER_PLAYER);
+        // group names are capped
+        for i in 0..(limits::MAX_GROUPS + 10) {
+            s.receive(0xA, &ClientMsg::GroupIdRequest { name: format!("g{i}\0").into_bytes() }.encode());
+        }
+        assert!(s.groups.len() <= limits::MAX_GROUPS);
     }
 
     #[test]

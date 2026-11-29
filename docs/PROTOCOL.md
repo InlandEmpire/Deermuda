@@ -1,4 +1,4 @@
-﻿# The Endless Forest 3.41 network protocol
+# The Endless Forest 3.41 network protocol
 
 Confidence tags: **[obs]** seen on the wire, **[dis]** read from disassembly of the game's own DLLs, **[orc]** confirmed
 with the *oracle* (real Microsoft DirectPlay client and server talking through a logging relay, `tools/dptest`),
@@ -187,7 +187,14 @@ The old "Login via Game Server" FSM (login/pass through network variables, reply
   4 s. The moon (rain `trunc|v| = 3`) does not change the weather state. Joining clients also re-read the state CSV
   for about a minute, whenever its length changes (`Change Trigger` on the text length) [obs]. `power status` shows the registrations per connected player.
 - tef-server holds all of these as "world variables" (persisted, restored, settable from the console) and acts as an
-  author through a reserved slot (the last announced one): `power <name> [value] [at <slot>] [as <slot>]`.
+  author through two reserved slots (the last two announced): `power <name> [value] [at <slot>] [as <slot>]`.
+- Twin gods / god sphere (TwinGods logic in AuthorPowerManager, GodSphere.cgr): god 1 / god 2 = the deer of the
+  `Previous` / `Before` author ID (the last two different rows that executed a power), or the gods' statues
+  (`0-Forest Objects : Position[3]`) when 0; the sphere sits 1.5 above god 1, halfway towards god 2. A slot only has a
+  position (`Other Players: Compensated matrix`) if the client loaded a deer for it, which LoadOtherPlayers does only
+  for active slots. So tef-server shows its two author slots as active players with a `Deer matrix` at the spawn point
+  (where the latest joining player first appeared, or `[author] spawn`), touches the partner row, then fires through
+  the main row. The joiners' state for twin gods is `row + partner/100` (FLOOR = Previous, FRAC*100 = Before). [dis]
 - Player slots: a client registers the variables of slots `0..PlayerCount` only when it joins, so the server must
   announce the final slot count from the start (the original announced 63; tef-server `[q3d] slots`, default 63).
 

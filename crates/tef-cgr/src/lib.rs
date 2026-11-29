@@ -1,4 +1,4 @@
-﻿//! Reader for Quest3D `.cgr` files (The Endless Forest 3).
+//! Reader for Quest3D `.cgr` files (The Endless Forest 3).
 //!
 //! File = `__3_NEWP` + header chunks (`tag len value`: NFCT, NPDS, NPMS, NPNE, NPE3...) + body. With `NPE3` set, the
 //! body is scrambled with a byte permutation: Fisher-Yates driven by MSVC `rand()` after `srand(body length)`
@@ -8,6 +8,8 @@
 //! The server only needs one thing from the game files: the GUIDs of the network variables in
 //! `engine/network/Common/networkValues.cgr`, which live in Array Tables (one network channel per cell).
 //! They are read from the user's installed game at runtime; nothing is copied into this repository.
+
+#![forbid(unsafe_code)]
 
 use std::path::Path;
 use tef_proto::Guid;

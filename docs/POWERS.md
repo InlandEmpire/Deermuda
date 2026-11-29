@@ -61,23 +61,33 @@ powers (lightning, presents, sounds, ...) only happen for the players who are on
 | 18 | apparition2 `[place]` | same set as apparition, shifted by 9: 1 fog grid, 2 candles | `power apparition2 2` |
 | 19 | sound `[place]` | 1 Tarzan, 2 tiger, 3 wolf, 4 church bell, 5 ship horn, 6 wind | `power sound 4` |
 | 20 | music `[saved]` | music track: 2 "Do a Deer", 3 "The Twin Gods", 4 "Happy Flowers", 5 "Silly Mushroom", 6 "Sad Song", 7 "Fear Stuff", 8 "Snow", 9 "Violent Fast", 10 "Violent Slow", 11 "New Fear Stuff", 12 "Twin Gods Banjo", 13 rest music. Probably -1 = stop (not checked) | `power music 4` |
-| 21 | twingods `[saved]` | above 0 = the twin gods fly with the last two authors; 0 = back to their statues. See below | `power twingods 1` |
+| 21 | twingods `[saved]` | above 0 = the twin gods fly with the server's two author deer at the spawn point; 0 = back to their statues. See below | `power twingods 1` |
 | 22 | music2 | same as music | |
 | 23 | overlay | full-screen effect: 1 black screen, 2 butterflies, 3 roaring deer | `power overlay 2` |
-| 24 | godsphere | 1 dove, 2 bubble, 3-9 spheres, drawn between the twin gods. See below | `power godsphere 3` |
+| 24 | godsphere | 1 dove, 2 bubble, 3-9 spheres, drawn at the server's author deer at the spawn point. See below | `power godsphere 3` |
 | 25 | moodloop | background sound loop: 1-7 "Other World" loops. Saved on the server, but the game doesn't replay it to late joiners | `power moodloop 2` |
 
 ## God sphere and twin gods
 
 These two are built around the authors themselves. In the original game, the twin gods were the two developers. When
-`twingods` is on, two god figures fly along with the last two authors who used a power. The god sphere is drawn between
-those two figures. When no author has acted yet, the gods stand at their statues in the forest.
+`twingods` is on, two god figures fly along with the last two authors who used a power. The god sphere is drawn 1.5 m
+above the first of them, halfway towards the second. When no author has acted yet, the gods stand at their statues
+in the forest.
 
-tef-server's author has no deer, so the gods (and the sphere between them) are placed somewhere far off in the
-world, and nobody sees them. That is why `power godsphere` seems to do nothing. Something to try, not verified:
-- `power godsphere 3 as 1` acts through player 1's author row. Then one god (and one end of the sphere) is player 1's
-  deer. The other end is still the server's author, so the sphere may show up between player 1 and that far-off spot.
-- With two players: `power soul as 1`, then `power godsphere 3 as 2`, makes the two players the last two authors.
+The game only knows where an author is if it has a deer. So for these two powers, tef-server shows **two author deer**
+side by side at the spawn point (player slots 61 and 62, which no player gets):
+- `power godsphere 3`: the deer appear, and about 5 seconds later (time for every game to load them) the server acts
+  once through slot 61 and then fires the sphere through slot 62. The sphere shows up just above the deer. They leave
+  again about a minute after the last god sphere.
+- `power twingods 1`: the same, and the deer stay until `power twingods 0` (then they leave about 10 seconds later).
+  Players who join while it is on see the gods too.
+- **The spawn point** is where the most recently joined player first appeared. The game has no fixed spawn: it puts a
+  returning player back where they last quit, and only a first-ever start picks a random spot. To fix the place
+  instead, set `[author] spawn = [x, y, z]` in `tef.toml`. `power status` shows the current spot.
+- The author deer copy the look (and standing/moving state) of a connected player, and show no symbol.
+- `as <slot>` still works for these two (no author deer then): the gods follow that player and the server's author.
+
+This is new and **not yet seen in game**.
 
 ## Good to know
 
@@ -87,7 +97,8 @@ world, and nobody sees them. That is why `power godsphere` seems to do nothing. 
   in quick succession work. The newest one is what late joiners would see if they joined during those seconds.
 - **Joining clients replay the saved state** (night, weather, forest, tint, music, twin gods). That is why
   reconnecting always shows the current weather.
-- **The server's author uses one player slot** (the last one of `[q3d] slots`, 62 by default). No player gets it.
+- **The server's author uses two player slots** (the last two of `[q3d] slots`, 61 and 62 by default). No player
+  gets them. They only show up as deer while the twin gods or a god sphere need them.
 - **`power status`** shows which author variables each connected client has registered. Each client registers the
   server's author row as soon as it joins.
 
