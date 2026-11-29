@@ -1,4 +1,12 @@
-﻿# Changelog
+# Changelog
+
+## Unreleased
+- Running behind a reverse proxy (nginx on port 80): `[http] trusted_proxies` / `TEF_TRUSTED_PROXIES`; real client
+  addresses from `X-Forwarded-For` for the per-address limits. Responses carry `X-Tef-Server: <version>`.
+- `tools/check-server.ps1`: checks the login and game ports from a player's PC (also through nginx).
+- The log names the first game query from each address, and the variable in rejected client writes.
+- Docs: patched clients need login on port 80. With `host:port` the game's login fails ('Something went
+  wrong'), because its web cache can't store `host:port` names. Fedora / Podman, nginx and port-closing steps.
 
 ## 0.3.0 (early)
 Ready to run on the internet (see [docs/SECURITY.md](docs/SECURITY.md) and [docs/DOCKER.md](docs/DOCKER.md)).

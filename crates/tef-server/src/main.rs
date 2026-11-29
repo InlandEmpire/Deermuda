@@ -109,6 +109,10 @@ fn main() {
     if let Ok(ip) = std::env::var("TEF_SERVER_IP") {
         cfg.http.server_ip = ip;
     }
+    // comma-separated reverse proxy addresses (e.g. nginx in front of a container)
+    if let Ok(list) = std::env::var("TEF_TRUSTED_PROXIES") {
+        cfg.http.trusted_proxies = list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    }
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let log_file = Some(cfg.server.log_file.trim().to_string()).filter(|s| !s.is_empty());
     match log_file {

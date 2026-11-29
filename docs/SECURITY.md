@@ -51,6 +51,7 @@ console (stdin; `docker attach`).
   - a request head must arrive completely within 20 s, and may be at most 16 KB;
   - responses must be sent within 30 s;
   - at most 100 requests per connection.
+- **Behind a reverse proxy:** `X-Forwarded-For` / `X-Real-IP` are only believed from addresses in`n  `[http] trusted_proxies` (or `TEF_TRUSTED_PROXIES`). The rightmost entry is used, the one the proxy added, so`n  a client can't pick its own address. Everyone else's headers are ignored.
 - **Methods and paths:** only GET and HEAD. Static files come only from the serve folder: `..`, encoded escapes and
   symlinks pointing outside it are refused.
 - **Brute force.** After 30 failed logins in 15 minutes, from one address or for one account name, the server

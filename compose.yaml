@@ -1,4 +1,4 @@
-﻿# docker compose up -d --build      (see docs/DOCKER.md before opening ports to the internet)
+# docker compose up -d --build      (see docs/DOCKER.md before opening ports to the internet)
 services:
   tef:
     build: .
@@ -7,8 +7,8 @@ services:
     restart: unless-stopped
     init: true
     ports:
-      # login + bootstrap (patched clients: the host:port you give tef-modder). Rootless Podman can't bind
-      # ports below 1024: run with TEF_HTTP_PORT=8080 and give clients host:8080.
+      # login + bootstrap. Must be host port 80: the game's login fails with host:port addresses (its web cache
+      # can't store "host:port"). Rootless Podman needs net.ipv4.ip_unprivileged_port_start=80 (docs/DOCKER.md).
       - "${TEF_HTTP_PORT:-80}:8080/tcp"
       - "25857:25857/udp"   # DirectPlay (the game always uses this port)
     environment:

@@ -102,7 +102,16 @@ pub async fn run(cfg: Config) -> Result<(), String> {
             info!("server_ip.txt answers {ip}");
         }
         check_serve_dir(&cfg.http.root, server_ip.is_some());
-        let site = crate::http::Site::new(cfg.http.root.clone(), accounts.clone(), cfg.accounts.auto_register, server_ip);
+        let mut site = crate::http::Site::new(cfg.http.root.clone(), accounts.clone(), cfg.accounts.auto_register, server_ip);
+        for p in &cfg.http.trusted_proxies {
+            match p.trim().parse::<IpAddr>() {
+                Ok(ip) => site.trusted_proxies.push(ip),
+                Err(_) => return Err(format!("[http] trusted_proxies: {p:?} is not an IP address")),
+            }
+        }
+        if !site.trusted_proxies.is_empty() {
+            info!("HTTP: X-Forwarded-For is believed from {:?} (reverse proxy)", site.trusted_proxies);
+        }
         if accounts.is_some() {
             login_tokens = Some(site.tokens.clone());
         }

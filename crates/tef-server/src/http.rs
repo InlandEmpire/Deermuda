@@ -1,4 +1,4 @@
-﻿//! Plain-HTTP bootstrap server for the files the client fetches from tale-of-tales.com at startup
+//! Plain-HTTP bootstrap server for the files the client fetches from tale-of-tales.com at startup
 //! (`patches/WebInterface3.4.cgr`, `patches/WebBasedObjects3.4.cgr`, `patches/server_ip.txt`, `News.cgr`,
 //! `register/ticket.txt`). Supports GET/HEAD and keep-alive (the client reuses connections).
 
@@ -32,12 +32,37 @@ pub struct Site {
     pub throttle: Arc<Throttle>,
     /// Successful web logins, so the game server only publishes symbols that a login produced.
     pub tokens: Arc<LoginTokens>,
+    /// Reverse proxies whose X-Forwarded-For / X-Real-IP is believed (the real client's address).
+    pub trusted_proxies: Vec<IpAddr>,
 }
 
 impl Site {
     pub fn new(root: PathBuf, accounts: Option<Arc<Mutex<Accounts>>>, auto_register: bool, server_ip: Option<String>) -> Site {
-        Site { root, accounts, auto_register, server_ip, throttle: Arc::default(), tokens: Arc::default() }
+        Site { root, accounts, auto_register, server_ip, throttle: Arc::default(), tokens: Arc::default(), trusted_proxies: Vec::new() }
     }
+
+    fn is_proxy(&self, ip: IpAddr) -> bool {
+        self.trusted_proxies.iter().any(|p| same_ip(*p, ip))
+    }
+
+    /// The address a request really comes from: the peer, or, from a trusted proxy, the client it names.
+    fn client_ip(&self, peer: IpAddr, req: &Request) -> IpAddr {
+        if !self.is_proxy(peer) {
+            return peer;
+        }
+        // X-Forwarded-For: the rightmost entry was added by our proxy (earlier ones are the client's own claims)
+        let from_xff = req.forwarded_for.as_deref().and_then(|v| v.rsplit(',').next()).and_then(|s| s.trim().parse::<IpAddr>().ok());
+        from_xff.or_else(|| req.real_ip.as_deref().and_then(|s| s.trim().parse().ok())).unwrap_or(peer)
+    }
+}
+
+/// Equal addresses, also across IPv4 and IPv4-mapped IPv6 (::ffff:a.b.c.d).
+fn same_ip(a: IpAddr, b: IpAddr) -> bool {
+    let canon = |x: IpAddr| match x {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    canon(a) == canon(b)
 }
 
 pub async fn serve(listener: TcpListener, site: Arc<Site>) {
@@ -46,8 +71,9 @@ pub async fn serve(listener: TcpListener, site: Arc<Site>) {
         match listener.accept().await {
             Ok((sock, peer)) => {
                 let site = site.clone();
-                // claim a connection slot before spending anything on it
-                let Some(slot) = Throttle::connection(&site.throttle, peer.ip()) else {
+                // claim a connection slot before spending anything on it (a trusted proxy carries many clients'
+                // requests, so only the total cap applies to it)
+                let Some(slot) = Throttle::connection(&site.throttle, peer.ip(), site.is_proxy(peer.ip())) else {
                     refused += 1;
                     if refused.is_power_of_two() {
                         warn!(%peer, refused, "HTTP connection refused: too many open connections");
@@ -75,6 +101,8 @@ struct Request {
     target: String,
     keep_alive: bool,
     host: String,
+    forwarded_for: Option<String>,
+    real_ip: Option<String>,
 }
 
 fn parse_request(head: &str) -> Option<Request> {
@@ -92,6 +120,7 @@ fn parse_request(head: &str) -> Option<Request> {
     let version = parts.next().unwrap_or("HTTP/1.0");
     let mut keep_alive = version.eq_ignore_ascii_case("HTTP/1.1");
     let mut host = String::new();
+    let (mut forwarded_for, mut real_ip) = (None, None);
     for l in lines {
         let Some((k, v)) = l.split_once(':') else { continue };
         let v = v.trim();
@@ -99,9 +128,13 @@ fn parse_request(head: &str) -> Option<Request> {
             keep_alive = v.eq_ignore_ascii_case("keep-alive") || (keep_alive && !v.eq_ignore_ascii_case("close"));
         } else if k.eq_ignore_ascii_case("host") {
             host = v.to_string();
+        } else if k.eq_ignore_ascii_case("x-forwarded-for") {
+            forwarded_for = Some(v.to_string());
+        } else if k.eq_ignore_ascii_case("x-real-ip") {
+            real_ip = Some(v.to_string());
         }
     }
-    Some(Request { method, target, keep_alive, host })
+    Some(Request { method, target, keep_alive, host, forwarded_for, real_ip })
 }
 
 async fn connection(mut sock: TcpStream, site: Arc<Site>) -> std::io::Result<()> {
@@ -130,20 +163,26 @@ async fn connection(mut sock: TcpStream, site: Arc<Site>) -> std::io::Result<()>
         let head = String::from_utf8_lossy(&buf[..end]).to_string();
         buf.drain(..end + 4);
         let Some(req) = parse_request(&head) else { return Ok(()) };
+        let client = site.client_ip(peer.ip(), &req);
         // account work hashes passwords on purpose slowly: keep it off the async threads
         let (req, (status, body, ctype, mtime)) = {
             let site = site.clone();
             tokio::task::spawn_blocking(move || {
-                let r = respond(&req, &site, peer.ip(), Instant::now());
+                let r = respond(&req, &site, client, Instant::now());
                 (req, r)
             })
             .await
             .map_err(std::io::Error::other)?
         };
-        info!(%peer, host = %req.host.escape_debug(), "HTTP {} {} -> {} ({} bytes)", req.method.escape_debug(), redact(&req.target).escape_debug(), status, body.len());
+        if client == peer.ip() {
+            info!(%peer, host = %req.host.escape_debug(), "HTTP {} {} -> {} ({} bytes)", req.method.escape_debug(), redact(&req.target).escape_debug(), status, body.len());
+        } else {
+            info!(%client, via = %peer, host = %req.host.escape_debug(), "HTTP {} {} -> {} ({} bytes)", req.method.escape_debug(), redact(&req.target).escape_debug(), status, body.len());
+        }
         let mut h = format!(
-            "HTTP/1.1 {status}\r\nDate: {}\r\nServer: tef-server\r\nContent-Length: {}\r\nContent-Type: {ctype}\r\nConnection: {}\r\n",
+            "HTTP/1.1 {status}\r\nDate: {}\r\nServer: tef-server\r\nX-Tef-Server: {}\r\nContent-Length: {}\r\nContent-Type: {ctype}\r\nConnection: {}\r\n",
             http_date(SystemTime::now()),
+            env!("CARGO_PKG_VERSION"),
             body.len(),
             if req.keep_alive { "keep-alive" } else { "close" }
         );
@@ -384,7 +423,7 @@ mod tests {
         let site = Site::new(std::env::temp_dir(), Some(Arc::new(Mutex::new(accounts))), false, Some("10.0.0.5".into()));
         let ip: IpAddr = "203.0.113.9".parse().unwrap();
         let call = |t: &str| {
-            let r = Request { method: "GET".into(), target: t.into(), keep_alive: true, host: "Tale-of-Tales.com".into() };
+            let r = Request { method: "GET".into(), target: t.into(), keep_alive: true, host: "Tale-of-Tales.com".into(), forwarded_for: None, real_ip: None };
             let (status, body, _, _) = respond(&r, &site, ip, Instant::now());
             (status, String::from_utf8(body).unwrap())
         };
@@ -401,12 +440,32 @@ mod tests {
     }
 
     #[test]
+    fn forwarded_for_only_from_trusted_proxies() {
+        let mut site = Site::new(std::env::temp_dir(), None, false, None);
+        site.trusted_proxies = vec!["127.0.0.1".parse().unwrap()];
+        let req = |xff: Option<&str>, real: Option<&str>| parse_request(&format!(
+            "GET / HTTP/1.1\r\nHost: h{}{}",
+            xff.map(|v| format!("\r\nX-Forwarded-For: {v}")).unwrap_or_default(),
+            real.map(|v| format!("\r\nX-Real-IP: {v}")).unwrap_or_default()
+        ))
+        .unwrap();
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+        // from the proxy: the rightmost X-Forwarded-For entry (what nginx added), not what the client claimed
+        assert_eq!(site.client_ip(ip("127.0.0.1"), &req(Some("6.6.6.6, 203.0.113.7"), None)), ip("203.0.113.7"));
+        assert_eq!(site.client_ip(ip("::ffff:127.0.0.1"), &req(Some("203.0.113.7"), None)), ip("203.0.113.7"));
+        assert_eq!(site.client_ip(ip("127.0.0.1"), &req(None, Some("198.51.100.4"))), ip("198.51.100.4"));
+        assert_eq!(site.client_ip(ip("127.0.0.1"), &req(Some("garbage"), None)), ip("127.0.0.1"));
+        // from anyone else: headers ignored
+        assert_eq!(site.client_ip(ip("203.0.113.9"), &req(Some("1.2.3.4"), Some("1.2.3.4"))), ip("203.0.113.9"));
+    }
+
+    #[test]
     fn brute_force_and_registration_limits() {
         let site = Site::new(std::env::temp_dir(), Some(Arc::new(Mutex::new(Accounts::in_memory().unwrap()))), true, None);
         site.accounts.as_ref().unwrap().lock().unwrap().create("Deer", "right", Some("FTiy")).unwrap();
         let now = Instant::now();
         let call = |t: &str, ip: &str| {
-            let r = Request { method: "GET".into(), target: t.into(), keep_alive: true, host: "h".into() };
+            let r = Request { method: "GET".into(), target: t.into(), keep_alive: true, host: "h".into(), forwarded_for: None, real_ip: None };
             String::from_utf8(respond(&r, &site, ip.parse().unwrap(), now).1).unwrap()
         };
         for _ in 0..crate::guard::limits::FAILS_PER_IP {

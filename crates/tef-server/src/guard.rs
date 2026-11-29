@@ -81,10 +81,11 @@ impl Drop for ConnSlot {
 
 impl Throttle {
     /// A slot for a new HTTP connection, or None if the server or this address has too many.
-    pub fn connection(this: &std::sync::Arc<Throttle>, ip: IpAddr) -> Option<ConnSlot> {
+    /// `proxy`: the address is a trusted reverse proxy carrying many clients; only the total cap applies.
+    pub fn connection(this: &std::sync::Arc<Throttle>, ip: IpAddr, proxy: bool) -> Option<ConnSlot> {
         let mut s = this.s.lock().unwrap_or_else(|e| e.into_inner());
         let mine = s.conns.get(&ip).copied().unwrap_or(0);
-        if s.total_conns >= limits::HTTP_CONNECTIONS || mine >= limits::HTTP_CONNECTIONS_PER_IP {
+        if s.total_conns >= limits::HTTP_CONNECTIONS || (!proxy && mine >= limits::HTTP_CONNECTIONS_PER_IP) {
             return None;
         }
         s.total_conns += 1;
@@ -172,11 +173,12 @@ mod tests {
     fn connection_caps() {
         let t = std::sync::Arc::new(Throttle::default());
         let ip: IpAddr = "203.0.113.5".parse().unwrap();
-        let held: Vec<_> = (0..limits::HTTP_CONNECTIONS_PER_IP).map(|_| Throttle::connection(&t, ip).unwrap()).collect();
-        assert!(Throttle::connection(&t, ip).is_none(), "per-address cap");
-        assert!(Throttle::connection(&t, "203.0.113.6".parse().unwrap()).is_some(), "others still get in");
+        let held: Vec<_> = (0..limits::HTTP_CONNECTIONS_PER_IP).map(|_| Throttle::connection(&t, ip, false).unwrap()).collect();
+        assert!(Throttle::connection(&t, ip, false).is_none(), "per-address cap");
+        assert!(Throttle::connection(&t, ip, true).is_some(), "a trusted proxy is not held to the per-address cap");
+        assert!(Throttle::connection(&t, "203.0.113.6".parse().unwrap(), false).is_some(), "others still get in");
         drop(held);
-        assert!(Throttle::connection(&t, ip).is_some(), "released on drop");
+        assert!(Throttle::connection(&t, ip, false).is_some(), "released on drop");
     }
 
     #[test]

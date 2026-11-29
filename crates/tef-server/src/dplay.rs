@@ -458,6 +458,10 @@ impl Host {
             return false;
         }
         e.1 += 1;
+        if e.1 == 1 {
+            // the first thing a game client sends: makes "can it reach me at all?" visible in the log
+            info!(%ip, "game client looking for the server (enum query answered)");
+        }
         self.enum_second.1 += 1;
         true
     }

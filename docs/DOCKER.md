@@ -15,13 +15,13 @@ Please report the output of the first build if it fails. Read [SECURITY.md](SECU
   from Tale of Tales is downloaded. The server refuses to start without it (`[game] require_tables`), because it is
   what lets the server check which player may write which variable.
 - **Ports:** TCP for login, published as host port 80 (it is 8080 inside the container), and **UDP 25857** for the
-  game. The game always uses 25857; the HTTP port is whatever you give tef-modder (`host` = 80, `host:8080` = 8080).
+  game. The game always uses 25857, and patched clients must reach login on **port 80**: give tef-modder just the host. With `host:port` the login fails, because the game's web cache can't store `host:port` names.
 - **Clients:** patched with tef-modder (a separate project), pointing at this host. Patched clients keep the bootstrap
   files locally, so this server only answers the login endpoints for them.
 
 ## Docker: one-time setup
 ```sh
-git clone <this repository> tef-emulator && cd tef-emulator
+git clone <repository URL> && cd The-Emulated-Forest
 mkdir -p docker-data/game/engine/network/Common
 # copy networkValues.cgr from a game install into docker-data/game/engine/network/Common/
 sudo chown -R 10001:10001 docker-data      # the container runs as uid 10001
@@ -35,19 +35,29 @@ Optional, for unpatched clients (hosts-file redirect) or tef-modder's "bootstrap
 
 ## Fedora with Podman (rootless)
 Podman builds and runs the same `Dockerfile`. Four differences from Docker matter here:
-- **No root.** The container runs as your user. Ports below 1024 aren't allowed, so login uses host port **8857**: in
-  tef-modder, enter `<host>:8857`. Any free port works: it maps to 8080 inside the container, which doesn't
-  clash with anything on the host. Check a port is free with `ss -tlnp | grep :8857`. UDP 25857 is fixed by the game.
+- **No root, but login must be on port 80.** The container runs as your user, and by default ordinary users can't
+  use ports below 1024, so step 0 allows port 80. It has to be 80: in tef-modder you enter just `<host>`. With
+  `<host>:<port>` the game's login fails ("Something went wrong. Please try again."), because the game saves every
+  download in a cache folder named after the host, and Windows doesn't allow `:` in folder names. Inside the
+  container the server still listens on 8080, which doesn't clash with anything on the host. UDP 25857 is fixed by
+  the game.
 - **SELinux.** The data folder is mounted with `:Z`.
 - **File ownership.** The container user (uid 10001) maps to a sub-uid of yours, so the data folder is
   `chown`ed with `podman unshare`.
 - **Firewall.** firewalld is not bypassed the way Docker bypasses ufw: you open the ports yourself.
 
+**0. Allow port 80 for your user** (once). Check nothing else uses it: `sudo ss -tlnp | grep ':80 '` must print
+nothing.
+```sh
+echo 'net.ipv4.ip_unprivileged_port_start=80' | sudo tee /etc/sysctl.d/90-unprivileged-port-80.conf
+sudo sysctl --system
+```
+
 **1. Install and get the code** (Podman is preinstalled on Fedora Workstation and Server):
 ```sh
 sudo dnf install -y podman git
-git clone <this repository> ~/tef-emulator
-cd ~/tef-emulator
+git clone <repository URL> ~/The-Emulated-Forest
+cd ~/The-Emulated-Forest
 ```
 
 **2. The one game file.** From the Windows PC (PowerShell, OpenSSH is built into Windows 11):
@@ -56,22 +66,22 @@ scp "C:\Program Files (x86)\Tale of Tales\The Endless Forest 3\engine\network\Co
 ```
 Then on Fedora:
 ```sh
-mkdir -p ~/tef-emulator/docker-data/game/engine/network/Common
-mv ~/networkValues.cgr ~/tef-emulator/docker-data/game/engine/network/Common/
-podman unshare chown -R 10001:10001 ~/tef-emulator/docker-data
+mkdir -p ~/The-Emulated-Forest/docker-data/game/engine/network/Common
+mv ~/networkValues.cgr ~/The-Emulated-Forest/docker-data/game/engine/network/Common/
+podman unshare chown -R 10001:10001 ~/The-Emulated-Forest/docker-data
 ```
 
 **3. Build the image** (it downloads the Rust image and the crates, and takes a few minutes):
 ```sh
-cd ~/tef-emulator
+cd ~/The-Emulated-Forest
 podman build -t tef-server:0.3.0 .
 ```
 
 **4. First run, in the foreground with the console.** Type `help`; Ctrl+C stops it:
 ```sh
 podman run --rm -it --name tef-server --init \
-  -p 8857:8080/tcp -p 25857:25857/udp \
-  -v ~/tef-emulator/docker-data:/data:Z \
+  -p 80:8080/tcp -p 25857:25857/udp \
+  -v ~/The-Emulated-Forest/docker-data:/data:Z \
   --read-only --tmpfs /tmp:size=16m --cap-drop=all --security-opt no-new-privileges \
   --memory=512m --cpus=1 --pids-limit=64 --ulimit nofile=4096:4096 \
   localhost/tef-server:0.3.0
@@ -81,22 +91,22 @@ Expect `network variables loaded from the game's networkValues.cgr` and `console
 
 **5. Open the ports** (firewalld):
 ```sh
-sudo firewall-cmd --permanent --add-port=8857/tcp --add-port=25857/udp
+sudo firewall-cmd --permanent --add-port=80/tcp --add-port=25857/udp
 sudo firewall-cmd --reload
 ```
-Forward the same two ports on your router. Then patch a client with tef-modder using `<public address>:8857`
-and log in.
+Forward the same two ports on your router (**TCP 80** and **UDP 25857**). Then patch a client with tef-modder
+using just `<public address>` (no port) and log in.
 
 **6. Run it as a service** (starts on boot, restarts on failure). Uses the Quadlet unit in `docker/`:
 ```sh
 mkdir -p ~/.config/containers/systemd
-cp ~/tef-emulator/docker/tef-server.container ~/.config/containers/systemd/
+cp ~/The-Emulated-Forest/docker/tef-server.container ~/.config/containers/systemd/
 systemctl --user daemon-reload
 systemctl --user start tef-server
 sudo loginctl enable-linger "$USER"          # keep it running when you are logged out / after reboot
 journalctl --user -u tef-server -f           # the log
 ```
-The unit expects the folder at `~/tef-emulator/docker-data`; edit `Volume=` in the copied file if it is elsewhere.
+The unit expects the folder at `~/The-Emulated-Forest/docker-data`; edit `Volume=` in the copied file if it is elsewhere.
 Stop with `systemctl --user stop tef-server`.
 
 **Managing it while it runs as a service:**
@@ -108,21 +118,134 @@ Stop with `systemctl --user stop tef-server`.
 - Updating: `git pull`, `podman build -t tef-server:0.3.0 .`, `systemctl --user restart tef-server`. If the
   version number changed, also update `Image=` in the unit and the tag.
 
-**Port 80 instead of 8857** (optional, so clients can enter just the host name):
+### Optional: port 80 already used by nginx (web server on the same machine)
+Skip this if nothing else uses port 80: the steps above (tef-server on port 80 itself) are the normal setup and
+need no nginx. If nginx (or another web server) already listens on port 80, tef-server can't take it. Let nginx pass only the
+game's paths (`/TheEndlessForest/...`) to tef-server on a local-only port. Your other sites are not affected.
+Other services such as Matrix, Rails or cloudflared don't need port 80 and are not affected either.
+
+**1. Check who has port 80:**
 ```sh
-echo 'net.ipv4.ip_unprivileged_port_start=80' | sudo tee /etc/sysctl.d/90-unprivileged-port-80.conf
-sudo sysctl --system
+sudo ss -tlnp | grep ':80 '
 ```
-Then publish `-p 80:8080/tcp` (or `PublishPort=80:8080/tcp` in the unit), and open `80/tcp` in firewalld instead
-of 8857.
+- `nginx` on `0.0.0.0:80` or `*:80` (or `[::]:80`): use this section.
+- Nothing listed: use step 0 above instead (tef-server takes 80 itself).
+- nginx only on `127.0.0.1:80` (sites reached only through cloudflared): port 80 isn't public yet, and the
+  `listen 80;` below makes nginx answer on it publicly too.
+
+**2. Run tef-server on a local-only port** (8857 here; any free port). Step 0 isn't needed. `127.0.0.1:` means only
+programs on this machine can reach it, so don't open it in the firewall or the router:
+```sh
+podman run --rm -it --name tef-server --init \
+  -p 127.0.0.1:8857:8080/tcp -p 25857:25857/udp \
+  -e TEF_TRUSTED_PROXIES=127.0.0.1 \
+  -v ~/tef-emulator/docker-data:/data:Z \
+  --read-only --tmpfs /tmp:size=16m --cap-drop=all --security-opt no-new-privileges \
+  --memory=512m --cpus=1 --pids-limit=64 --ulimit nofile=4096:4096 \
+  localhost/tef-server:0.3.0
+```
+(Use your data folder in `-v`.) For the systemd unit, change `PublishPort=80:8080/tcp` to
+`PublishPort=127.0.0.1:8857:8080/tcp` and add `Environment=TEF_TRUSTED_PROXIES=127.0.0.1`.
+
+**3. An nginx server block for the game**, e.g. `/etc/nginx/conf.d/tef.conf`. The game sends `Host: <your IP>`
+(the address you gave tef-modder), so the block matches on that and leaves your other sites alone:
+```nginx
+server {
+    listen 80;
+    listen [::]:80;
+    server_name 136.38.247.228;          # the address in tef-modder (your public IP or a DNS-only host name)
+
+    location /TheEndlessForest/ {
+        proxy_pass http://127.0.0.1:8857;
+        proxy_set_header Host $host;
+        # set (not append): the client can't fake its address
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_read_timeout 30s;
+        client_max_body_size 1k;
+    }
+    location / { return 404; }
+}
+```
+Then reload it:
+```sh
+sudo nginx -t && sudo systemctl reload nginx
+```
+- **SELinux** may forbid nginx from connecting to port 8857 (the error log shows `Permission denied` and
+  `connect() to 127.0.0.1:8857 failed`). Allow it with:
+  ```sh
+  sudo setsebool -P httpd_can_network_connect 1
+  ```
+  If you already proxy Synapse or Rails through nginx, this is probably on already.
+- **No HTTPS, no redirect, no Cloudflare for this block.** The 2012 client only speaks plain HTTP. The game
+  connects UDP 25857 to the same address, so it must be your real IP, or a host name that points straight at it
+  ("DNS only", not proxied by Cloudflare, which carries neither plain UDP nor this game).
+
+**4. Check that the server sees real client addresses.** After a login, the log should show
+`HTTP GET ... client=<player's IP> via=...`. If it shows `peer=<something> ...` without `client=`, the connection from
+nginx came from another address: put the address shown after `peer=` into `TEF_TRUSTED_PROXIES` (comma-separate
+several) and restart. Only programs on this machine can reach the local-only port, so trusting that address is
+safe. Without this, every player counts as one address for the login lockout.
+
+**5. Ports:** the router forwards **TCP 80** (already, if nginx serves sites on it) and **UDP 25857** to this machine.
+The firewall needs `80/tcp` (usually already open for nginx) and `25857/udp`. In tef-modder, enter just
+`136.38.247.228`. Check from Windows with `tools\check-server.ps1 -Server 136.38.247.228`: it should report
+`tef-server 0.3.0 behind nginx`.
+
+### Closing ports you opened earlier
+For example, the 8857 tried above. In the firewall:
+```sh
+sudo firewall-cmd --list-ports                      # what is open now
+sudo firewall-cmd --permanent --remove-port=8857/tcp
+sudo firewall-cmd --permanent --remove-port=8857/udp   # only if you opened UDP 8857 too ("not enabled" is fine)
+sudo firewall-cmd --reload
+sudo firewall-cmd --list-ports                      # 8857 is gone; keep 25857/udp (and 80/tcp)
+```
+If you added it with a zone (`--zone=...`), add the same `--zone=...` to the remove commands.
+`sudo firewall-cmd --get-active-zones` shows the zones. On the router, delete the port-forwarding rule for 8857
+(TCP and/or UDP), and keep the ones for UDP 25857 and TCP 80. The local-only `127.0.0.1:8857` from the nginx setup
+needs neither: nothing outside the machine can reach it.
 
 **Client addresses:** Podman's default rootless networking on current Fedora (pasta) keeps the players' real
 addresses, which the per-address limits rely on. Check the log: `web login ok ... ip=` should show their public
 IPs. If they all show the same private address, run with `--network=host`, or `Network=host` in the unit.
 
 `podman compose up -d --build` with `compose.yaml` also works if `podman-compose` is installed (`sudo dnf install
-podman-compose`). Run it as `TEF_HTTP_PORT=8857 podman compose up -d --build`, because rootless can't publish
-port 80.
+podman-compose`). Its login port is 80, so step 0 is needed for it too.
+
+## Troubleshooting: the game doesn't connect
+Start with the server log. When anything reaches the server, it logs lines like these:
+- `HTTP GET ...`: someone reached the login port;
+- `game client looking for the server`: someone reached the game port;
+- `CONNECT`, then `player joined`: a client connected.
+
+If none of these appear while a client tries to connect, the packets aren't arriving. Check the hops in order. The
+checker below runs on a Windows PC and tests both ports the way the game does:
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\check-server.ps1 -Server <address>
+```
+1. **On the server itself:** `curl -i http://127.0.0.1/TheEndlessForest/` must answer `404` with
+   `Server: tef-server`. If it doesn't, the container isn't running or the mapping is wrong. It must be
+   `-p 80:8080`: the server listens on 8080 *inside* the container.
+2. **From a PC on the same network, using the server's LAN address** (for example `192.168.1.20`, shown by
+   `ip -4 addr`): run the checker with `-Server <LAN address>`. If this fails, it's the firewall.
+   `sudo firewall-cmd --list-all` must show `80/tcp` and `25857/udp` (or a port range covering them) in the
+   active zone.
+3. **The public address, tested from outside your network** (a phone hotspot, a friend). A PC at home that uses
+   your own public IP often gets **no answer even when everything is right**: many routers don't loop traffic
+   back in ("NAT hairpinning"). Play from home with the LAN address (patch that client with tef-modder using
+   `<LAN address>`), and give the public address to players outside. If the test from outside fails, check
+   the router: forward **TCP 80** and **UDP 25857** to the server's LAN address. Also check that the public IP is
+   really yours: with carrier-grade NAT (common on mobile and some fibre ISPs) the router's WAN address is
+   not the address the internet sees, and no port forward can work.
+4. **The client:** tef-modder's status line must say `Patched -> <address>` with **no port**: with `<address>:<port>` the login fails with "Something went wrong. Please try again." (the game can't create a cache folder named `host:port`). Re-apply after changing the
+   address. The game always uses UDP 25857, whatever HTTP port you give.
+
+`podman compose` failing with `failed to connect to the docker API at unix:///run/user/1000/podman/podman.sock`
+means it's using Docker's compose plugin, which needs Podman's socket: `systemctl --user enable --now podman.socket`.
+`podman run` or the systemd unit doesn't need it.
 
 ## Opening it to the internet
 1. Forward **UDP 25857** and **TCP 80** (or the HTTP port you chose) to the host. Nothing else.

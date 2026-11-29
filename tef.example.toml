@@ -23,6 +23,9 @@ bind = "127.0.0.1:80"
 # Mirrors http://tale-of-tales.com/ (needs TheEndlessForest/... inside; tools\setup-serve.ps1 fills it).
 root = "serve"
 
+# Reverse proxies (e.g. nginx) whose X-Forwarded-For names the real client; only these are believed.
+trusted_proxies = []
+
 [q3d]
 # Send item-ownership info to late joiners (DX8_Server::SetPlayerControlUpdates).
 player_control_updates = true

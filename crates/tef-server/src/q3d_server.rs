@@ -464,6 +464,18 @@ impl Q3dServer {
         Access::Relay
     }
 
+    /// A readable name for a variable in logs.
+    fn var_label(&self, guid: Option<Guid>) -> String {
+        let Some(g) = guid else { return "unregistered item".into() };
+        if let Some(w) = self.world.get(&g) {
+            return w.name.clone();
+        }
+        if let Some((col, row)) = self.player_rows.get(&g) {
+            return format!("{col}[{row}]");
+        }
+        g.to_string()
+    }
+
     fn reject(&mut self, slot: Option<usize>, why: &str) {
         let Some(p) = slot.and_then(|s| self.slots.get_mut(s)).and_then(|p| p.as_mut()) else { return };
         p.rejected += 1;
@@ -839,7 +851,8 @@ impl Q3dServer {
             }
             let access = self.access(from_slot, guid, Some(&value));
             if let Access::Deny(why) = access {
-                self.reject(from_slot, why);
+                let what = self.var_label(guid);
+                self.reject(from_slot, &format!("{why} ({what})"));
                 continue;
             }
             if let Some(lv) = &self.login {

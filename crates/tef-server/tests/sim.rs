@@ -536,7 +536,47 @@ fn web_login_with_real_game_variables() {
     }
 }
 
-/// Author power from the console reaches a client, with the real Author Data GUIDs (skipped without the game).
+/// The login exactly as the real server is set up (all tables loaded, write checks and the symbol check on):
+/// the client's ClientBasedLogin after a web login must publish its symbol.
+#[test]
+fn web_login_with_production_setup() {
+    let dir = std::path::Path::new(r"C:\Program Files (x86)\Tale of Tales\The Endless Forest 3");
+    let Ok(lv) = tef_server::run::load_login_vars(dir) else { return };
+    let vars = tef_cgr::load_network_vars(dir).unwrap();
+    let find = |col: &str, row: u32| vars.iter().find(|v| v.table == "PlayerData" && v.column == col && v.row == row).unwrap().clone();
+    let mut s = Sim::new();
+    s.server.q3d.set_login_vars(lv);
+    s.server.q3d.set_world_vars(tef_server::run::world_vars(&vars));
+    s.server.q3d.set_player_vars(vars.iter().filter(|v| v.table == "PlayerData").map(|v| ((v.column.clone(), v.row), v.guid)).collect());
+    let tokens = std::sync::Arc::new(tef_server::guard::LoginTokens::default());
+    let t2 = tokens.clone();
+    s.server.q3d.set_symbol_check(std::sync::Arc::new(move |sym: &[u8]| t2.take(Instant::now(), sym)));
+    let a = s.add(2302, "alpha");
+    s.connect(a); // slot 1
+    let (pw, sym, login, signal) = (find("password text", 1), find("symbol text", 1), find("login text", 1), find("Login Request Signal", 1));
+    let mut m = ClientMsg::GroupIdRequest { name: b"Default\0".to_vec() }.encode();
+    m.extend(ClientMsg::GroupIdRequest { name: b"LoginDetails\0".to_vec() }.encode());
+    for g in [pw.guid, sym.guid, login.guid, signal.guid] {
+        m.extend(ClientMsg::RequestItemId { guid: g }.encode());
+    }
+    s.send_app(a, &m);
+    s.run(Duration::from_millis(50), Duration::from_millis(10));
+    let ids: HashMap<Guid, u16> = s.c(a).server_msgs().into_iter().filter_map(|m| if let ServerMsg::ItemId { guid, item } = m { Some((guid, item)) } else { None }).collect();
+    let groups: Vec<_> = s.c(a).server_msgs().into_iter().filter_map(|m| if let ServerMsg::GroupId { index, name } = m { Some((index, name)) } else { None }).collect();
+    let login_group = groups.iter().find(|g| g.1 == b"LoginDetails\0").unwrap().0 as u16;
+    // the web login (logingetdata.php) issued the token for "GoXM"
+    tokens.issue(Instant::now(), "GoXM");
+    // "Finalize Login cc": Login Request Signal 1, password text, login text
+    let g = ClientMsg::GroupData(GroupData {
+        group: login_group,
+        entries: vec![(ids[&signal.guid], 1f32.to_le_bytes().to_vec()), (ids[&pw.guid], b"ClientBasedLogin\r\nGoXM\0".to_vec()), (ids[&login.guid], b"asdf\0".to_vec())],
+    });
+    s.send_app(a, &g.encode());
+    s.run(Duration::from_millis(100), Duration::from_millis(10));
+    let got = s.c(a).server_msgs().into_iter().any(|m| matches!(&m, ServerMsg::GroupData(g) if g.entries.contains(&(ids[&sym.guid], b"GoXM\0".to_vec()))));
+    assert!(got, "the symbol must be published");
+}
+
 /// Internet-facing abuse: floods from spoofed addresses must not amplify, grow memory without bound, or panic.
 #[test]
 fn floods_from_spoofed_addresses_are_bounded() {

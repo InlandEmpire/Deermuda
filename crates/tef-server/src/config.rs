@@ -90,6 +90,9 @@ pub struct HttpCfg {
     /// If set, patches/server_ip.txt answers this address instead of the file (LAN / Docker: the address
     /// clients should connect to).
     pub server_ip: String,
+    /// Reverse proxies (e.g. nginx) whose `X-Forwarded-For` / `X-Real-IP` header names the real client. Only
+    /// connections from these addresses are believed; everyone else's headers are ignored.
+    pub trusted_proxies: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -118,7 +121,7 @@ impl Default for UdpCfg {
 }
 impl Default for HttpCfg {
     fn default() -> Self {
-        HttpCfg { enabled: true, bind: "127.0.0.1:80".into(), root: PathBuf::from("serve"), server_ip: String::new() }
+        HttpCfg { enabled: true, bind: "127.0.0.1:80".into(), root: PathBuf::from("serve"), server_ip: String::new(), trusted_proxies: Vec::new() }
     }
 }
 impl Default for Q3dCfg {
