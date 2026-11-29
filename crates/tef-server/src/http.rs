@@ -1,0 +1,332 @@
+﻿//! Plain-HTTP bootstrap server for the files the client fetches from tale-of-tales.com at startup
+//! (`patches/WebInterface3.4.cgr`, `patches/WebBasedObjects3.4.cgr`, `patches/server_ip.txt`, `News.cgr`,
+//! `register/ticket.txt`). Supports GET/HEAD and keep-alive (the client reuses connections).
+
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tracing::{debug, info, warn};
+
+use crate::accounts::{Accounts, Login};
+
+/// What the HTTP side serves: static files under `root` plus the register/*.php account endpoints.
+pub struct Site {
+    pub root: PathBuf,
+    pub accounts: Option<Arc<Mutex<Accounts>>>,
+    pub auto_register: bool,
+    /// Answer for patches/server_ip.txt (instead of the file).
+    pub server_ip: Option<String>,
+}
+
+pub async fn serve(listener: TcpListener, site: Arc<Site>) {
+    loop {
+        match listener.accept().await {
+            Ok((sock, peer)) => {
+                let site = site.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = connection(sock, &site).await {
+                        debug!(%peer, "http connection ended: {e}");
+                    }
+                });
+            }
+            Err(e) => {
+                warn!("http accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+struct Request {
+    method: String,
+    target: String,
+    keep_alive: bool,
+    host: String,
+}
+
+fn parse_request(head: &str) -> Option<Request> {
+    let mut lines = head.split("\r\n");
+    let first = lines.next()?;
+    let mut parts = first.split_whitespace();
+    let method = parts.next()?.to_string();
+    let mut target = parts.next()?.to_string();
+    // Quest3D's cache check asks for `script.php_name=..&pass=..` (the '?' replaced by '_'): treat it as a query.
+    if !target.contains('?') {
+        if let Some(i) = target.to_ascii_lowercase().find(".php_") {
+            target.replace_range(i + 4..i + 5, "?");
+        }
+    }
+    let version = parts.next().unwrap_or("HTTP/1.0");
+    let mut keep_alive = version.eq_ignore_ascii_case("HTTP/1.1");
+    let mut host = String::new();
+    for l in lines {
+        let Some((k, v)) = l.split_once(':') else { continue };
+        let v = v.trim();
+        if k.eq_ignore_ascii_case("connection") {
+            keep_alive = v.eq_ignore_ascii_case("keep-alive") || (keep_alive && !v.eq_ignore_ascii_case("close"));
+        } else if k.eq_ignore_ascii_case("host") {
+            host = v.to_string();
+        }
+    }
+    Some(Request { method, target, keep_alive, host })
+}
+
+async fn connection(mut sock: TcpStream, site: &Site) -> std::io::Result<()> {
+    let peer = sock.peer_addr()?;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        // read one request head
+        let end = loop {
+            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i;
+            }
+            if buf.len() > 32 * 1024 {
+                return Ok(());
+            }
+            let mut tmp = [0u8; 4096];
+            let n = match tokio::time::timeout(Duration::from_secs(20), sock.read(&mut tmp)).await {
+                Ok(r) => r?,
+                Err(_) => return Ok(()),
+            };
+            if n == 0 {
+                return Ok(());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+        buf.drain(..end + 4);
+        let Some(req) = parse_request(&head) else { return Ok(()) };
+        let (status, body, ctype, mtime) = respond(&req, site);
+        info!(%peer, host = %req.host, "HTTP {} {} -> {} ({} bytes)", req.method, redact(&req.target), status, body.len());
+        let mut h = format!(
+            "HTTP/1.1 {status}\r\nDate: {}\r\nServer: tef-server\r\nContent-Length: {}\r\nContent-Type: {ctype}\r\nConnection: {}\r\n",
+            http_date(SystemTime::now()),
+            body.len(),
+            if req.keep_alive { "keep-alive" } else { "close" }
+        );
+        if let Some(m) = mtime {
+            h.push_str(&format!("Last-Modified: {}\r\n", http_date(m)));
+        }
+        h.push_str("\r\n");
+        sock.write_all(h.as_bytes()).await?;
+        if !req.method.eq_ignore_ascii_case("HEAD") {
+            sock.write_all(&body).await?;
+        }
+        if !req.keep_alive {
+            sock.shutdown().await?;
+            return Ok(());
+        }
+    }
+}
+
+/// Hide `pass=` values in logs.
+fn redact(target: &str) -> String {
+    let Some((path, q)) = target.split_once('?') else { return target.to_string() };
+    let q: Vec<String> = q.split('&').map(|kv| if kv.to_ascii_lowercase().starts_with("pass=") { "pass=***".to_string() } else { kv.to_string() }).collect();
+    format!("{path}?{}", q.join("&"))
+}
+
+/// Decode an application/x-www-form-urlencoded query into (key, value) pairs (keys lowercased).
+pub fn query(target: &str) -> Vec<(String, String)> {
+    let Some((_, q)) = target.split_once('?') else { return vec![] };
+    q.split('&')
+        .filter_map(|kv| {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            let dec = |s: &str| percent_decode(&s.replace('+', " "));
+            Some((dec(k)?.to_ascii_lowercase(), dec(v)?))
+        })
+        .collect()
+}
+
+/// register/logingetdata.php, register/logingetdataDEV.php, register/saveplayerdata.php
+fn php(req: &Request, site: &Site, script: &str) -> Option<(&'static str, Vec<u8>, &'static str, Option<SystemTime>)> {
+    let accounts = site.accounts.as_ref()?;
+    let q = query(&req.target);
+    let get = |k: &str| q.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()).unwrap_or_default();
+    let (name, pass) = (get("name"), get("pass"));
+    let db = accounts.lock().unwrap_or_else(|e| e.into_inner());
+    let body = match script {
+        "logingetdata.php" | "logingetdatadev.php" => {
+            let r = db.login(&name, &pass, site.auto_register);
+            match &r {
+                Login::Ok(a) => info!(name = %a.name, symbol = %a.symbol, admin = a.admin, "web login ok"),
+                Login::Created(a) => info!(name = %a.name, symbol = %a.symbol, "web login: new account registered"),
+                Login::WrongPassword => warn!(name = %name, "web login: wrong password"),
+                Login::Unknown => warn!(name = %name, "web login: unknown account (create one with `tef-server account add`)"),
+            }
+            r.response()
+        }
+        "saveplayerdata.php" => {
+            if db.save_spells(&name, &pass, &get("spelldata")) {
+                info!(name = %name, spells = %get("spelldata"), "player data saved");
+                "OK\n".to_string()
+            } else {
+                warn!(name = %name, "saveplayerdata: bad credentials");
+                "Wrong password.\n".to_string()
+            }
+        }
+        _ => return None,
+    };
+    Some(("200 OK", body.into_bytes(), "text/html", None))
+}
+
+fn respond(req: &Request, site: &Site) -> (&'static str, Vec<u8>, &'static str, Option<SystemTime>) {
+    let get = req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD");
+    if !get {
+        return ("405 Method Not Allowed", b"method not allowed".to_vec(), "text/plain", None);
+    }
+    let path = req.target.split(['?', '#']).next().unwrap_or("/");
+    let lower = path.to_ascii_lowercase();
+    if lower == "/theendlessforest/patches/server_ip.txt" {
+        if let Some(ip) = &site.server_ip {
+            return ("200 OK", ip.clone().into_bytes(), "text/plain", None);
+        }
+    }
+    if let Some(script) = lower.strip_prefix("/theendlessforest/register/") {
+        if let Some(r) = php(req, site, script) {
+            return r;
+        }
+    }
+    let root = &site.root;
+    match resolve(root, path).and_then(|p| std::fs::read(&p).ok().map(|d| (p, d))) {
+        Some((p, data)) => {
+            let mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+            let ctype = match p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
+                Some("txt") => "text/plain",
+                Some("html") | Some("htm") => "text/html",
+                _ => "application/octet-stream",
+            };
+            ("200 OK", data, ctype, mtime)
+        }
+        None => {
+            warn!("HTTP 404 for {}", req.target);
+            ("404 Not Found", b"not found".to_vec(), "text/plain", None)
+        }
+    }
+}
+
+/// Map a URL path to a file under `root`, refusing anything that escapes it. Percent-escapes are decoded.
+pub fn resolve(root: &Path, url_path: &str) -> Option<PathBuf> {
+    let decoded = percent_decode(url_path)?;
+    let rel = Path::new(decoded.trim_start_matches(['/', '\\']));
+    let mut out = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(p) => out.push(p),
+            _ => return None,
+        }
+    }
+    if out.is_file() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let h = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(h, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    let s = String::from_utf8(out).ok()?;
+    if s.contains('\0') {
+        return None;
+    }
+    Some(s)
+}
+
+/// RFC 7231 IMF-fixdate.
+pub fn http_date(t: SystemTime) -> String {
+    let secs = t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    let wd = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][days.rem_euclid(7) as usize];
+    let mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(m - 1) as usize];
+    format!("{wd}, {d:02} {mon} {y} {:02}:{:02}:{:02} GMT", sod / 3600, sod / 60 % 60, sod % 60)
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates() {
+        assert_eq!(http_date(UNIX_EPOCH), "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(http_date(UNIX_EPOCH + Duration::from_secs(1_795_914_581)), "Sun, 29 Nov 2026 01:09:41 GMT");
+    }
+
+    #[test]
+    fn traversal_refused() {
+        let root = std::env::temp_dir();
+        assert!(resolve(&root, "/../x").is_none());
+        assert!(resolve(&root, "/%2e%2e/x").is_none());
+        assert!(resolve(&root, "/a%00b").is_none());
+        assert!(resolve(&root, "/%zz").is_none());
+    }
+
+    #[test]
+    fn query_decoding() {
+        let q = query("/x?name=Gekke+Mens&pass=a%26b&spellData=2.,6,19,18");
+        let want: Vec<(String, String)> = [("name", "Gekke Mens"), ("pass", "a&b"), ("spelldata", "2.,6,19,18")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        assert_eq!(q, want);
+        assert_eq!(redact("/a.php?name=x&pass=secret"), "/a.php?name=x&pass=***");
+    }
+
+    #[test]
+    fn php_endpoints() {
+        let accounts = Accounts::in_memory().unwrap();
+        accounts.create("Deer", "pw", Some("FTiy")).unwrap();
+        let site = Site { root: std::env::temp_dir(), accounts: Some(Arc::new(Mutex::new(accounts))), auto_register: false, server_ip: Some("10.0.0.5".into()) };
+        let call = |t: &str| {
+            let r = Request { method: "GET".into(), target: t.into(), keep_alive: true, host: "Tale-of-Tales.com".into() };
+            let (status, body, _, _) = respond(&r, &site);
+            (status, String::from_utf8(body).unwrap())
+        };
+        assert_eq!(call("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=pw"), ("200 OK", "FTiy\n4\n0,0,0,0\n0\n".into()));
+        assert_eq!(call("/TheEndlessForest/register/logingetdataDEV.php?name=deer&pass=pw").1, "FTiy\n4\n0,0,0,0\n0\n");
+        assert_eq!(call("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=x").1, "Wrong password.\n");
+        assert_eq!(call("/TheEndlessForest/register/logingetdata.php?name=Nobody&pass=x").1, "Please register.\n");
+        assert_eq!(call("/TheEndlessForest/register/saveplayerdata.php?name=Deer&pass=pw&spellData=2.,6,19,18").1, "OK\n");
+        assert_eq!(call("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=pw").1, "FTiy\n4\n2.,6,19,18\n0\n");
+        assert_eq!(call("/TheEndlessForest/register/nope.php").0, "404 Not Found");
+        assert_eq!(call("/TheEndlessForest/patches/server_ip.txt").1, "10.0.0.5");
+    }
+
+    #[test]
+    fn request_parsing() {
+        let r = parse_request("GET /TheEndlessForest/News.cgr HTTP/1.1\r\nUser-Agent: Quest3D/3.0 (http://www.quest3d.com)\r\nHost: Tale-of-Tales.com").unwrap();
+        assert_eq!((r.method.as_str(), r.target.as_str(), r.keep_alive, r.host.as_str()), ("GET", "/TheEndlessForest/News.cgr", true, "Tale-of-Tales.com"));
+        let r = parse_request("HEAD /TheEndlessForest/register/logingetdataDEV.php_name=fawn&pass=x HTTP/1.1\r\nHost: a").unwrap();
+        assert_eq!(r.target, "/TheEndlessForest/register/logingetdataDEV.php?name=fawn&pass=x");
+        assert_eq!(redact(&r.target), "/TheEndlessForest/register/logingetdataDEV.php?name=fawn&pass=***");
+        let r = parse_request("HEAD / HTTP/1.1\r\nConnection: close").unwrap();
+        assert!(!r.keep_alive);
+        assert!(parse_request("").is_none());
+    }
+}

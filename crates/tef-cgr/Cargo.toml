@@ -1,0 +1,10 @@
+﻿[package]
+name = "tef-cgr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Reader for Quest3D .cgr graph files as shipped with The Endless Forest 3 (decryption + chunk walk)"
+
+[dependencies]
+tef-proto = { path = "../tef-proto" }

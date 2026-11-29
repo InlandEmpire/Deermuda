@@ -1,0 +1,923 @@
+﻿//! Reimplementation of the Quest3D Network Manage *server* (`DX8_Server` in channel DLL
+//! 11737E4A-A69C-4946-9D48-E560F3F29A7B), sans-IO. It is a generic shared-variable relay:
+//! * clients register item GUIDs (type 0) and get 1-based ids in first-registration order (type 2), plus the
+//!   item's last known value (type 3) if the server has one;
+//! * clients publish batched item values per group (type 9); the server stores the latest value of each item and
+//!   marks it dirty for every *other* player; dirty items are flushed to a player in one type 9 per group, only
+//!   when that player's send queue is empty;
+//! * player slots: type 4 (your slot + DPNID), type 6 (slot count), type 7 (slot active), type 15 (someone left);
+//! * group names -> ids (type 10), per-group reliability (type 11), item ownership (type 5),
+//!   large packages (types 13/14), and a 0.5 s server clock broadcast (type 16).
+//! Function references in comments are to the original DLL.
+
+use std::collections::{HashMap, HashSet};
+
+use tef_proto::q3d::{self, ClientMsg, GroupData, ServerMsg};
+use tef_proto::wire::hex;
+use tef_proto::Guid;
+use tracing::{debug, info, warn};
+
+#[derive(Debug, Clone)]
+pub struct Q3dConfig {
+    /// `DX8_Server::SetPlayerControlUpdates`: also tell late joiners who controls an item.
+    pub player_control_updates: bool,
+    /// Added to the server clock broadcast (seconds).
+    pub time_offset: f64,
+    /// Log every decoded message.
+    pub dump: bool,
+    /// Player slot count announced to clients (type 6) from the first join on. Clients register the network
+    /// variables of slots `0..count` only when they join, so this must cover every slot that will ever be used,
+    /// or earlier players never see later ones. The original server announced 63 (its historical maximum); the
+    /// game's PlayerData table has 122 rows.
+    pub slots: u32,
+}
+
+/// Rows of the PlayerData table in networkValues.cgr: the hard upper bound for player slots.
+pub const MAX_SLOTS: u32 = 122;
+
+impl Default for Q3dConfig {
+    fn default() -> Self {
+        Self { player_control_updates: true, time_offset: 0.0, dump: false, slots: 63 }
+    }
+}
+
+/// A message for the transport. `dpnid` 0 = all players.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Send {
+    pub dpnid: u32,
+    pub data: Vec<u8>,
+    pub reliable: bool,
+}
+
+#[derive(Debug, Default)]
+struct ItemData {
+    data: Vec<u8>,
+    large: bool,
+    owner: Option<u32>,
+    large_guid: Guid,
+    server_only: bool,
+    chunks: Vec<Vec<u8>>,
+}
+
+#[derive(Debug, Default)]
+struct Dirty {
+    order: Vec<u16>,
+    set: HashSet<u16>,
+}
+
+#[derive(Debug)]
+struct Player {
+    dpnid: u32,
+    name: String,
+    groups: HashMap<u16, Dirty>,
+    /// (item, chunk indices still to send)
+    large_pending: Vec<(u16, Vec<usize>)>,
+    /// Name from the slot's login text (what the player typed when logging in).
+    account: Option<String>,
+    /// Symbol published after a web login.
+    symbol: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct GroupName {
+    name: Vec<u8>,
+    guaranteed: bool,
+}
+
+/// The per-player login variables of the `PlayerData` table in `engine/network/Common/networkValues.cgr`
+/// (row = player slot). Needed for the one piece of game logic the original server ran itself: after a web login
+/// the client sets its `password text` to `"ClientBasedLogin\r\n<symbol>"` and waits until the server publishes
+/// `<symbol>` as its `symbol text` (LoginRequest.cgr, state "Symbol on Server?"; the symbol variable is fed from
+/// the server-side array "Server Data for Players: Symbol").
+#[derive(Debug, Clone, Default)]
+pub struct LoginVars {
+    password_rows: HashMap<Guid, u32>,
+    login_rows: HashMap<Guid, u32>,
+    symbol_by_row: HashMap<u32, Guid>,
+    /// Network group of the symbol variable ("Default").
+    symbol_group: Vec<u8>,
+}
+
+impl LoginVars {
+    /// From (column, row, guid, group) of the PlayerData table.
+    pub fn new<'a>(vars: impl IntoIterator<Item = (&'a str, u32, Guid, &'a str)>) -> Option<LoginVars> {
+        let mut lv = LoginVars::default();
+        for (col, row, guid, group) in vars {
+            match col {
+                "password text" => {
+                    lv.password_rows.insert(guid, row);
+                }
+                "login text" => {
+                    lv.login_rows.insert(guid, row);
+                }
+                "symbol text" => {
+                    lv.symbol_by_row.insert(row, guid);
+                    lv.symbol_group = group.as_bytes().to_vec();
+                }
+                _ => {}
+            }
+        }
+        (!lv.password_rows.is_empty() && !lv.symbol_by_row.is_empty()).then_some(lv)
+    }
+}
+
+/// How a network variable's value is encoded on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueKind {
+    /// Network Text: C string including its NUL.
+    Text,
+    /// Network Value: f32.
+    Value,
+    /// Network Matrix: 16 x f32.
+    Matrix,
+    /// Trigger / Buffer / unknown: raw bytes.
+    Raw,
+}
+
+impl ValueKind {
+    pub fn from_channel_name(n: &str) -> ValueKind {
+        match n {
+            "Network Text" => ValueKind::Text,
+            "Network Value" => ValueKind::Value,
+            "Network Matrix" | "NetworkMatrix" => ValueKind::Matrix,
+            _ => ValueKind::Raw,
+        }
+    }
+
+    /// Parse a console value into wire bytes.
+    pub fn encode(self, s: &str) -> Result<Vec<u8>, String> {
+        match self {
+            ValueKind::Text => {
+                let mut v = s.replace("\\r", "\r").replace("\\n", "\n").into_bytes();
+                v.push(0);
+                Ok(v)
+            }
+            ValueKind::Value => s.trim().parse::<f32>().map(|f| f.to_le_bytes().to_vec()).map_err(|_| format!("not a number: {s}")),
+            ValueKind::Matrix => {
+                let f: Result<Vec<f32>, _> = s.split([',', ' ']).filter(|x| !x.is_empty()).map(|x| x.parse::<f32>()).collect();
+                match f {
+                    Ok(f) if f.len() == 16 => Ok(f.iter().flat_map(|x| x.to_le_bytes()).collect()),
+                    _ => Err("a matrix is 16 numbers".into()),
+                }
+            }
+            ValueKind::Raw => tef_proto::wire::unhex(s).ok_or_else(|| "raw values are hex".to_string()),
+        }
+    }
+
+    /// Show wire bytes for the console.
+    pub fn display(self, v: &[u8]) -> String {
+        match self {
+            ValueKind::Text => format!("{:?}", String::from_utf8_lossy(v.split(|&c| c == 0).next().unwrap_or(&[]))),
+            ValueKind::Value if v.len() == 4 => format!("{}", f32::from_le_bytes([v[0], v[1], v[2], v[3]])),
+            ValueKind::Matrix if v.len() == 64 => {
+                let f: Vec<String> = v.chunks_exact(4).map(|c| format!("{}", f32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
+                f.join(",")
+            }
+            _ => hex(v),
+        }
+    }
+}
+
+/// A server-owned network variable (world state): persisted, settable from the console.
+#[derive(Debug, Clone)]
+pub struct WorldVar {
+    /// Console name, e.g. `graves` or `Author Power State text[0]`.
+    pub name: String,
+    pub guid: Guid,
+    pub kind: ValueKind,
+    pub group: Vec<u8>,
+}
+
+/// PlayerData columns the server owns. The client reads them at row "Server ID val" (0):
+/// engine/network/Player/MaintainPlayerNetworkChannels.cgr, "Maintain Server Network Channels".
+pub const WORLD_COLUMNS: &[(&str, &str)] = &[
+    ("Graves Configuration", "graves"),
+    ("Stones Configuration", "stones"),
+    ("Message from Server", "message"),
+    ("Souls Released", "souls-released"),
+    ("Souls Converted", "souls-converted"),
+];
+
+/// `"ClientBasedLogin\r\n<symbol>"` (a Network Text value: C string with its NUL).
+fn client_based_login(v: &[u8]) -> Option<Vec<u8>> {
+    let s: &[u8] = v.split(|&c| c == 0).next().unwrap_or(&[]);
+    let rest = s.strip_prefix(b"ClientBasedLogin")?;
+    let rest = rest.strip_prefix(b"\r\n").or_else(|| rest.strip_prefix(b"\n"))?;
+    (!rest.is_empty()).then(|| rest.to_vec())
+}
+
+pub struct Q3dServer {
+    cfg: Q3dConfig,
+    login: Option<LoginVars>,
+    world: HashMap<Guid, WorldVar>,
+    world_changes: Vec<(Guid, Vec<u8>)>,
+    server_dpnid: u32,
+    items: Vec<Guid>,
+    item_index: HashMap<Guid, u16>,
+    data: HashMap<u16, ItemData>,
+    slots: Vec<Option<Player>>,
+    /// Highest slot count ever (`[esi+9C]`), sent in types 6 and 15.
+    slot_count: u32,
+    groups: Vec<GroupName>,
+    last_time_sent: Option<f64>,
+    out: Vec<Send>,
+}
+
+impl Q3dServer {
+    pub fn new(cfg: Q3dConfig, server_dpnid: u32) -> Self {
+        Q3dServer {
+            cfg,
+            login: None,
+            world: HashMap::new(),
+            world_changes: Vec::new(),
+            server_dpnid,
+            items: Vec::new(),
+            item_index: HashMap::new(),
+            data: HashMap::new(),
+            slots: Vec::new(),
+            slot_count: 0,
+            groups: Vec::new(),
+            last_time_sent: None,
+            out: Vec::new(),
+        }
+    }
+
+    /// Enable the server-side half of web logins (see [`LoginVars`]).
+    pub fn set_login_vars(&mut self, lv: LoginVars) {
+        self.login = Some(lv);
+    }
+
+    /// Declare the server-owned (world) variables.
+    pub fn set_world_vars(&mut self, vars: Vec<WorldVar>) {
+        self.world = vars.into_iter().map(|v| (v.guid, v)).collect();
+    }
+
+    pub fn world_vars(&self) -> Vec<&WorldVar> {
+        let mut v: Vec<&WorldVar> = self.world.values().collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
+    }
+
+    pub fn world_var(&self, name: &str) -> Option<WorldVar> {
+        self.world.values().find(|v| v.name.eq_ignore_ascii_case(name)).cloned()
+    }
+
+    /// Current value of a variable, if the server holds one.
+    pub fn value_of(&self, guid: &Guid) -> Option<&[u8]> {
+        self.item_index.get(guid).and_then(|id| self.data.get(id)).map(|d| d.data.as_slice()).filter(|d| !d.is_empty())
+    }
+
+    /// Load a persisted world value at startup (no broadcast, no change record).
+    pub fn restore_world(&mut self, guid: Guid, value: Vec<u8>) {
+        if let Some(id) = self.ensure_item(guid) {
+            self.item_mut(id).data = value;
+        }
+    }
+
+    /// Set a world value from the console: stored, persisted, and pushed to every player.
+    pub fn set_world(&mut self, guid: Guid, value: Vec<u8>) -> bool {
+        let Some(var) = self.world.get(&guid).cloned() else { return false };
+        let Some(id) = self.ensure_item(guid) else { return false };
+        let group = self.ensure_group(&var.group);
+        self.item_mut(id).data = value.clone();
+        for p in self.slots.iter_mut().flatten() {
+            let dirty = p.groups.entry(group).or_default();
+            if dirty.set.insert(id) {
+                dirty.order.push(id);
+            }
+        }
+        self.world_changes.push((guid, value));
+        true
+    }
+
+    /// World values changed since the last call (to persist).
+    pub fn take_world_changes(&mut self) -> Vec<(Guid, Vec<u8>)> {
+        std::mem::take(&mut self.world_changes)
+    }
+
+    /// Id for a GUID, registering it like CreateItemGuid would.
+    fn ensure_item(&mut self, guid: Guid) -> Option<u16> {
+        if let Some(&id) = self.item_index.get(&guid) {
+            return Some(id);
+        }
+        if self.items.len() >= u16::MAX as usize {
+            return None;
+        }
+        self.items.push(guid);
+        let id = self.items.len() as u16;
+        self.item_index.insert(guid, id);
+        Some(id)
+    }
+
+    fn ensure_group(&mut self, name: &[u8]) -> u16 {
+        match self.groups.iter().position(|g| g.name.eq_ignore_ascii_case(name)) {
+            Some(i) => i as u16,
+            None => {
+                self.groups.push(GroupName { name: name.to_vec(), guaranteed: false });
+                (self.groups.len() - 1) as u16
+            }
+        }
+    }
+
+    /// Publish `symbol` as the `symbol text` of player slot `row` to every player (the requester included).
+    fn publish_symbol(&mut self, row: u32, symbol: &[u8]) {
+        let Some(lv) = self.login.clone() else { return };
+        let Some(&guid) = lv.symbol_by_row.get(&row) else {
+            warn!(row, "no symbol variable for this player slot");
+            return;
+        };
+        let Some(id) = self.ensure_item(guid) else { return };
+        let group = self.ensure_group(&lv.symbol_group);
+        let mut v = symbol.to_vec();
+        v.push(0);
+        self.item_mut(id).data = v;
+        for p in self.slots.iter_mut().flatten() {
+            let dirty = p.groups.entry(group).or_default();
+            if dirty.set.insert(id) {
+                dirty.order.push(id);
+            }
+        }
+        let shown = String::from_utf8_lossy(symbol).into_owned();
+        if let Some(Some(p)) = self.slots.get_mut(row as usize) {
+            p.symbol = Some(shown.clone());
+        }
+        info!(slot = row, symbol = %shown.escape_debug(), "symbol published");
+    }
+
+    fn send(&mut self, dpnid: u32, m: ServerMsg, reliable: bool) {
+        if self.cfg.dump {
+            info!(target: "dump", "q3d -> {} {}", if dpnid == 0 { "all".to_string() } else { format!("{dpnid:08x}") }, m.summary());
+        }
+        self.out.push(Send { dpnid, data: m.encode(), reliable });
+    }
+
+    /// Messages produced since the last call.
+    pub fn take_output(&mut self) -> Vec<Send> {
+        std::mem::take(&mut self.out)
+    }
+
+    pub fn slot_of(&self, dpnid: u32) -> Option<usize> {
+        self.slots.iter().position(|p| p.as_ref().is_some_and(|p| p.dpnid == dpnid))
+    }
+
+    /// (slot, dpnid, name) for every connected player.
+    pub fn roster(&self) -> Vec<(usize, u32, String)> {
+        self.slots.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|p| (i, p.dpnid, p.name.clone()))).collect()
+    }
+
+    /// (slot, dpnid, DirectPlay name, account, symbol) for every connected player.
+    pub fn who(&self) -> Vec<(usize, u32, String, Option<String>, Option<String>)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.as_ref().map(|p| (i, p.dpnid, p.name.clone(), p.account.clone(), p.symbol.clone())))
+            .collect()
+    }
+
+    pub fn dpnid_of_slot(&self, slot: usize) -> Option<u32> {
+        self.slots.get(slot).and_then(|p| p.as_ref()).map(|p| p.dpnid)
+    }
+
+    pub fn item_count(&self) -> usize {
+        self.items.len()
+    }
+
+    /// `CreatePlayers`: give the player the first free slot, tell it its number, broadcast slot count + states.
+    pub fn player_joined(&mut self, dpnid: u32, name: &str) {
+        let slot = match self.slot_of(dpnid) {
+            Some(s) => s,
+            None => {
+                let p = Player { dpnid, name: name.to_string(), groups: HashMap::new(), large_pending: Vec::new(), account: None, symbol: None };
+                // Slot 0 is the server's own (LoadOtherPlayers.cgr only draws players with `A!=0 & A!=B`, and the
+                // world variables live at row "Server ID" 0). Never give it to a client.
+                if self.slots.is_empty() {
+                    self.slots.push(None);
+                }
+                match self.slots.iter().skip(1).position(|s| s.is_none()).map(|i| i + 1) {
+                    Some(i) => {
+                        self.slots[i] = Some(p);
+                        i
+                    }
+                    None => {
+                        self.slots.push(Some(p));
+                        self.slots.len() - 1
+                    }
+                }
+            }
+        };
+        info!(dpnid = format!("{dpnid:08x}"), slot, name, "player slot assigned");
+        if slot as u32 >= self.cfg.slots.min(MAX_SLOTS) {
+            warn!(slot, "more players than announced slots ([q3d] slots); earlier players will not see this one");
+        }
+        self.send(dpnid, ServerMsg::PlayerNumber { index: slot as u32, dpnid }, true);
+        self.slot_count = self.slot_count.max(self.slots.len() as u32).max(self.cfg.slots.min(MAX_SLOTS));
+        self.send(0, ServerMsg::PlayerCount(self.slot_count), true);
+        // SendPlayerStateUpdates -> SendPlayerStateChange, which always broadcasts (for every slot).
+        for i in 0..(self.slot_count as usize).max(self.slots.len()) {
+            // slot 0 = the server, always present (the original server reported it active too)
+            let active = i == 0 || self.slots.get(i).is_some_and(|s| s.is_some());
+            self.send(0, ServerMsg::PlayerState { index: i as u32, active }, true);
+        }
+    }
+
+    /// `DestroyPlayers`: free the slot, drop items the player controlled, broadcast.
+    pub fn player_left(&mut self, dpnid: u32) {
+        let Some(slot) = self.slot_of(dpnid) else { return };
+        self.slots[slot] = None;
+        let owned: Vec<u16> = self.data.iter().filter(|(_, d)| d.owner == Some(slot as u32)).map(|(id, _)| *id).collect();
+        for id in &owned {
+            self.data.remove(id);
+        }
+        // forget the slot's logged-in symbol so late joiners don't see it on the next occupant
+        if let Some(id) = self.login.as_ref().and_then(|lv| lv.symbol_by_row.get(&(slot as u32))).and_then(|g| self.item_index.get(g)).copied() {
+            self.data.remove(&id);
+        }
+        info!(dpnid = format!("{dpnid:08x}"), slot, dropped_items = owned.len(), "player slot freed");
+        self.send(0, ServerMsg::PlayerState { index: slot as u32, active: false }, true);
+        self.send(0, ServerMsg::PlayerLeft(self.slot_count), true);
+    }
+
+    /// One DirectPlay message from a player (may hold several Quest3D messages).
+    pub fn receive(&mut self, from: u32, data: &[u8]) {
+        for item in q3d::split(data) {
+            let (t, d) = match item {
+                Ok(x) => x,
+                Err(e) => {
+                    warn!(from = format!("{from:08x}"), "truncated Quest3D message ({e}): {}", short(data));
+                    break;
+                }
+            };
+            let msg = match ClientMsg::decode(t, d) {
+                Ok(m) => m,
+                Err(e) => {
+                    warn!(from = format!("{from:08x}"), ty = t, "malformed Quest3D message ({e}): {}", short(d));
+                    continue;
+                }
+            };
+            if self.cfg.dump {
+                info!(target: "dump", "q3d <- {from:08x} {}", msg.summary());
+            }
+            self.handle(from, msg);
+        }
+    }
+
+    fn item_mut(&mut self, id: u16) -> &mut ItemData {
+        self.data.entry(id).or_default()
+    }
+
+    fn handle(&mut self, from: u32, msg: ClientMsg) {
+        match msg {
+            ClientMsg::RequestItemId { guid } => {
+                // CreateItemGuid
+                if let Some(&id) = self.item_index.get(&guid) {
+                    self.send(from, ServerMsg::ItemId { guid, item: id }, true);
+                    self.send_item_state(from, id);
+                } else if self.items.len() < u16::MAX as usize {
+                    self.items.push(guid);
+                    let id = self.items.len() as u16;
+                    self.item_index.insert(guid, id);
+                    self.send(from, ServerMsg::ItemId { guid, item: id }, true);
+                } else {
+                    warn!("item table full; ignoring {guid}");
+                }
+            }
+            ClientMsg::ItemControl { owner, item, raw } => {
+                let d = self.item_mut(item);
+                if d.owner != Some(owner) {
+                    d.owner = Some(owner);
+                    if self.cfg.dump {
+                        info!(target: "dump", "q3d -> all ItemControl item={item} owner={owner}");
+                    }
+                    self.out.push(Send { dpnid: 0, data: q3d::frame(q3d::ty::ITEM_CONTROL, &raw), reliable: true });
+                }
+            }
+            ClientMsg::GroupData(g) => self.group_data(from, g),
+            ClientMsg::GroupIdRequest { name } => {
+                // RequestGroupNameID: the name is a C string; compare case-insensitively.
+                let name: Vec<u8> = name.iter().copied().take_while(|&c| c != 0).collect();
+                let idx = match self.groups.iter().position(|g| g.name.eq_ignore_ascii_case(&name)) {
+                    Some(i) => i,
+                    None => {
+                        self.groups.push(GroupName { name: name.clone(), guaranteed: false });
+                        debug!(group = %String::from_utf8_lossy(&name), index = self.groups.len() - 1, "new group");
+                        self.groups.len() - 1
+                    }
+                };
+                let mut z = name;
+                z.push(0);
+                self.send(from, ServerMsg::GroupId { index: idx as u32, name: z }, true);
+            }
+            ClientMsg::GroupGuaranteed { group, guaranteed } => {
+                if let Some(g) = self.groups.get_mut(group as usize) {
+                    g.guaranteed = guaranteed;
+                }
+            }
+            ClientMsg::Ping => {}
+            ClientMsg::LargeBegin { guid, item, server_only } => {
+                // ConfirmLargeNetworkPackage
+                let d = self.item_mut(item);
+                d.server_only = server_only;
+                d.large_guid = guid;
+                d.chunks.clear();
+                self.send(0, ServerMsg::LargeBegin { item, guid }, true);
+            }
+            ClientMsg::LargeChunk(c, raw) => {
+                // ProcessLargeNetworkPackage
+                let server_dpnid = self.server_dpnid;
+                let d = self.data.entry(c.item).or_default();
+                if d.large_guid != c.guid {
+                    warn!(item = c.item, "large package chunk with unexpected guid; ignored");
+                    return;
+                }
+                d.large = true;
+                d.chunks.push(raw);
+                let idx = d.chunks.len() - 1;
+                let server_only = d.server_only;
+                for p in self.slots.iter_mut().flatten() {
+                    if p.dpnid == from || (server_only && p.dpnid != server_dpnid) {
+                        continue;
+                    }
+                    match p.large_pending.iter_mut().find(|(i, _)| *i == c.item) {
+                        Some((_, v)) => v.push(idx),
+                        None => p.large_pending.push((c.item, vec![idx])),
+                    }
+                }
+            }
+            ClientMsg::Unknown { ty, data } => debug!(from = format!("{from:08x}"), ty, "ignored message type: {}", short(&data)),
+        }
+    }
+
+    /// `ProcessGroupMessage`
+    fn group_data(&mut self, from: u32, g: GroupData) {
+        for (id, value) in g.entries {
+            if let Some(lv) = &self.login {
+                let guid = id.checked_sub(1).and_then(|i| self.items.get(i as usize)).copied();
+                if let Some(row) = guid.and_then(|g| lv.password_rows.get(&g)).copied() {
+                    if let Some(sym) = client_based_login(&value) {
+                        self.publish_symbol(row, &sym);
+                    }
+                } else if let Some(row) = guid.and_then(|g| lv.login_rows.get(&g)).copied() {
+                    let name = String::from_utf8_lossy(value.split(|&c| c == 0).next().unwrap_or(&[])).into_owned();
+                    debug!(slot = row, name, "login name variable set");
+                    if let Some(Some(p)) = self.slots.get_mut(row as usize) {
+                        p.account = Some(name);
+                    }
+                }
+            }
+            if let Some(guid) = id.checked_sub(1).and_then(|i| self.items.get(i as usize)).copied() {
+                if self.world.contains_key(&guid) {
+                    self.world_changes.push((guid, value.clone()));
+                }
+            }
+            self.item_mut(id).data = value;
+            for p in self.slots.iter_mut().flatten() {
+                if p.dpnid == from {
+                    continue;
+                }
+                let dirty = p.groups.entry(g.group).or_default();
+                if dirty.set.insert(id) {
+                    dirty.order.push(id);
+                }
+            }
+        }
+    }
+
+    /// `SendPlayerDataStateUpdate`: current state of one item for one player.
+    fn send_item_state(&mut self, to: u32, id: u16) {
+        let Some(d) = self.data.get(&id) else { return };
+        if !d.large {
+            let data = d.data.clone();
+            let owner = d.owner;
+            self.send(to, ServerMsg::ItemData { item: id, data }, true);
+            if let (true, Some(owner)) = (self.cfg.player_control_updates, owner) {
+                self.send(to, ServerMsg::ItemControl { owner, item: id }, true);
+            }
+        } else {
+            let guid = d.large_guid;
+            let n = d.chunks.len();
+            self.send(to, ServerMsg::LargeBegin { item: id, guid }, true);
+            if let Some(slot) = self.slot_of(to) {
+                let p = self.slots[slot].as_mut().unwrap();
+                match p.large_pending.iter_mut().find(|(i, _)| *i == id) {
+                    Some((_, v)) => v.extend(0..n),
+                    None => p.large_pending.push((id, (0..n).collect())),
+                }
+            }
+        }
+    }
+
+    /// `SendPackagesToPlayers`, called every server tick. `now_secs` is the server clock;
+    /// `queue_empty(dpnid)` mirrors CheckPlayerWaitTime (DirectPlay send queue empty).
+    pub fn tick(&mut self, now_secs: f64, queue_empty: impl Fn(u32) -> bool) {
+        let t = now_secs + self.cfg.time_offset;
+        if self.last_time_sent.is_none_or(|last| (t - last).abs() > 0.5) {
+            self.last_time_sent = Some(t);
+            // too chatty for the dump
+            self.out.push(Send { dpnid: 0, data: ServerMsg::Time(t).encode(), reliable: true });
+        }
+        for slot in 0..self.slots.len() {
+            let Some(p) = self.slots[slot].as_mut() else { continue };
+            if !queue_empty(p.dpnid) {
+                continue;
+            }
+            let dpnid = p.dpnid;
+            let mut batches: Vec<(u16, Vec<u16>)> = Vec::new();
+            for (g, dirty) in p.groups.iter_mut() {
+                if !dirty.order.is_empty() {
+                    batches.push((*g, std::mem::take(&mut dirty.order)));
+                    dirty.set.clear();
+                }
+            }
+            batches.sort_by_key(|(g, _)| *g);
+            let mut chunks: Vec<Vec<u8>> = Vec::new();
+            let mut finished = Vec::new();
+            for (k, (item, idxs)) in p.large_pending.iter_mut().enumerate() {
+                if let Some(i) = idxs.pop() {
+                    if let Some(c) = self.data.get(item).and_then(|d| d.chunks.get(i)) {
+                        chunks.push(c.clone());
+                    }
+                }
+                if idxs.is_empty() {
+                    finished.push(k);
+                }
+            }
+            for k in finished.into_iter().rev() {
+                p.large_pending.remove(k);
+            }
+            for (g, ids) in batches {
+                let entries: Vec<(u16, Vec<u8>)> =
+                    ids.into_iter().filter_map(|id| self.data.get(&id).filter(|d| !d.large).map(|d| (id, d.data.clone()))).collect();
+                if entries.is_empty() {
+                    continue;
+                }
+                let reliable = self.groups.get(g as usize).is_some_and(|x| x.guaranteed);
+                self.send(dpnid, ServerMsg::GroupData(GroupData { group: g, entries }), reliable);
+            }
+            for c in chunks {
+                self.send(dpnid, ServerMsg::LargeChunk(c), true);
+            }
+        }
+    }
+}
+
+fn short(d: &[u8]) -> String {
+    if d.len() <= 48 {
+        hex(d)
+    } else {
+        format!("{}... ({} bytes)", hex(&d[..48]), d.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msgs(out: &[Send]) -> Vec<(u32, ServerMsg)> {
+        out.iter()
+            .flat_map(|s| q3d::split(&s.data).into_iter().map(move |r| (s.dpnid, r.unwrap())))
+            .map(|(d, (t, b))| (d, ServerMsg::decode(t, b).unwrap()))
+            .collect()
+    }
+
+    fn g(n: u8) -> Guid {
+        Guid([n; 16])
+    }
+
+    #[test]
+    fn join_assigns_slots_and_broadcasts() {
+        let mut s = Q3dServer::new(Q3dConfig::default(), 1);
+        s.player_joined(0xA, "a");
+        s.player_joined(0xB, "b");
+        let m = msgs(&s.take_output());
+        // slot 0 is the server's: clients start at 1, and slot 0 is always reported active
+        assert!(m.contains(&(0xA, ServerMsg::PlayerNumber { index: 1, dpnid: 0xA })));
+        assert!(m.contains(&(0xB, ServerMsg::PlayerNumber { index: 2, dpnid: 0xB })));
+        assert!(m.contains(&(0, ServerMsg::PlayerCount(63))));
+        assert!(m.contains(&(0, ServerMsg::PlayerState { index: 0, active: true })));
+        assert!(m.contains(&(0, ServerMsg::PlayerState { index: 2, active: true })));
+        assert!(m.contains(&(0, ServerMsg::PlayerState { index: 62, active: false })));
+        s.player_left(0xA);
+        let m = msgs(&s.take_output());
+        assert_eq!(m, vec![(0, ServerMsg::PlayerState { index: 1, active: false }), (0, ServerMsg::PlayerLeft(63))]);
+        // the freed slot is reused, slot 0 never
+        s.player_joined(0xC, "c");
+        let m = msgs(&s.take_output());
+        assert!(m.contains(&(0xC, ServerMsg::PlayerNumber { index: 1, dpnid: 0xC })));
+        assert!(m.contains(&(0, ServerMsg::PlayerState { index: 0, active: true })));
+    }
+
+    /// Regression: the first player must be told about slots that later players will use (it only registers the
+    /// network variables of announced slots when it joins).
+    #[test]
+    fn first_player_is_told_all_slots() {
+        let mut s = Q3dServer::new(Q3dConfig { slots: 8, ..Q3dConfig::default() }, 1);
+        s.player_joined(0xA, "a");
+        let m = msgs(&s.take_output());
+        assert!(m.contains(&(0, ServerMsg::PlayerCount(8))), "{m:?}");
+        assert_eq!(m.iter().filter(|(_, x)| matches!(x, ServerMsg::PlayerState { .. })).count(), 8);
+        // more than announced still works for the newcomer, but is clamped to the table size
+        let mut s = Q3dServer::new(Q3dConfig { slots: 500, ..Q3dConfig::default() }, 1);
+        s.player_joined(0xA, "a");
+        assert!(msgs(&s.take_output()).contains(&(0, ServerMsg::PlayerCount(MAX_SLOTS))));
+    }
+
+    #[test]
+    fn items_and_relay() {
+        let mut s = Q3dServer::new(Q3dConfig::default(), 1);
+        s.player_joined(0xA, "a");
+        s.player_joined(0xB, "b");
+        s.take_output();
+        // both register the same two GUIDs; ids are 1-based, in first-registration order
+        let reg = |s: &mut Q3dServer, p: u32| {
+            let mut b = ClientMsg::RequestItemId { guid: g(1) }.encode();
+            b.extend(ClientMsg::RequestItemId { guid: g(2) }.encode());
+            s.receive(p, &b);
+        };
+        reg(&mut s, 0xA);
+        assert_eq!(msgs(&s.take_output()), vec![(0xA, ServerMsg::ItemId { guid: g(1), item: 1 }), (0xA, ServerMsg::ItemId { guid: g(2), item: 2 })]);
+        // A publishes item 1 in group 0
+        s.receive(0xA, &ClientMsg::GroupData(GroupData { group: 0, entries: vec![(1, vec![7, 7])] }).encode());
+        s.tick(0.0, |_| true);
+        let m = msgs(&s.take_output());
+        assert!(m.contains(&(0xB, ServerMsg::GroupData(GroupData { group: 0, entries: vec![(1, vec![7, 7])] }))));
+        assert!(!m.iter().any(|(d, x)| *d == 0xA && matches!(x, ServerMsg::GroupData(_))), "sender must not get its own data back");
+        // B registers late and gets id + current value
+        reg(&mut s, 0xB);
+        let m = msgs(&s.take_output());
+        assert_eq!(m[0], (0xB, ServerMsg::ItemId { guid: g(1), item: 1 }));
+        assert_eq!(m[1], (0xB, ServerMsg::ItemData { item: 1, data: vec![7, 7] }));
+        // nothing dirty any more
+        s.tick(0.1, |_| true);
+        assert!(msgs(&s.take_output()).iter().all(|(_, x)| matches!(x, ServerMsg::Time(_))));
+    }
+
+    #[test]
+    fn dirty_waits_for_empty_queue_and_coalesces() {
+        let mut s = Q3dServer::new(Q3dConfig::default(), 1);
+        s.player_joined(0xA, "a");
+        s.player_joined(0xB, "b");
+        s.receive(0xA, &ClientMsg::GroupData(GroupData { group: 2, entries: vec![(5, vec![1])] }).encode());
+        s.tick(0.0, |_| false);
+        s.take_output();
+        s.receive(0xA, &ClientMsg::GroupData(GroupData { group: 2, entries: vec![(5, vec![2])] }).encode());
+        s.tick(0.1, |_| true);
+        let m: Vec<_> = msgs(&s.take_output()).into_iter().filter(|(_, x)| matches!(x, ServerMsg::GroupData(_))).collect();
+        assert_eq!(m, vec![(0xB, ServerMsg::GroupData(GroupData { group: 2, entries: vec![(5, vec![2])] }))]);
+    }
+
+    #[test]
+    fn groups_and_time() {
+        let mut s = Q3dServer::new(Q3dConfig::default(), 1);
+        s.player_joined(0xA, "a");
+        s.take_output();
+        s.receive(0xA, &ClientMsg::GroupIdRequest { name: b"Players\0".to_vec() }.encode());
+        s.receive(0xA, &ClientMsg::GroupIdRequest { name: b"players\0".to_vec() }.encode());
+        s.receive(0xA, &ClientMsg::GroupIdRequest { name: b"other\0".to_vec() }.encode());
+        let m = msgs(&s.take_output());
+        assert_eq!(m[0].1, ServerMsg::GroupId { index: 0, name: b"Players\0".to_vec() });
+        assert_eq!(m[1].1, ServerMsg::GroupId { index: 0, name: b"players\0".to_vec() });
+        assert_eq!(m[2].1, ServerMsg::GroupId { index: 1, name: b"other\0".to_vec() });
+        s.tick(1.0, |_| true);
+        s.tick(1.2, |_| true);
+        s.tick(1.6, |_| true);
+        let times: Vec<_> = msgs(&s.take_output()).into_iter().filter(|(_, x)| matches!(x, ServerMsg::Time(_))).collect();
+        assert_eq!(times.len(), 2);
+    }
+
+    #[test]
+    fn control_and_large_packages() {
+        let mut s = Q3dServer::new(Q3dConfig::default(), 1);
+        s.player_joined(0xA, "a");
+        s.player_joined(0xB, "b");
+        s.take_output();
+        let ctl = |o: u32, i: u16| {
+            let mut raw = o.to_le_bytes().to_vec();
+            raw.extend(i.to_le_bytes());
+            ClientMsg::ItemControl { owner: o, item: i, raw }.encode()
+        };
+        s.receive(0xA, &ctl(1, 3));
+        s.receive(0xA, &ctl(1, 3));
+        let m = msgs(&s.take_output());
+        assert_eq!(m, vec![(0, ServerMsg::ItemControl { owner: 1, item: 3 })]);
+        // large package from A reaches B only
+        s.receive(0xA, &ClientMsg::LargeBegin { guid: g(9), item: 4, server_only: false }.encode());
+        let chunk = tef_proto::q3d::LargeChunk { item: 4, total_len: 3, offset: 0, guid: g(9), chunk_len: 3, chunk_count: 1, data: vec![1, 2, 3] };
+        let raw = chunk.encode();
+        s.receive(0xA, &ClientMsg::LargeChunk(chunk, raw.clone()).encode());
+        s.tick(0.0, |_| true);
+        let m = msgs(&s.take_output());
+        assert!(m.contains(&(0, ServerMsg::LargeBegin { item: 4, guid: g(9) })));
+        assert!(m.contains(&(0xB, ServerMsg::LargeChunk(raw))));
+        assert!(!m.iter().any(|(d, x)| *d == 0xA && matches!(x, ServerMsg::LargeChunk(_))));
+        // A leaving drops the item it controlled
+        s.player_left(0xA);
+        assert!(!s.data.contains_key(&3));
+    }
+
+    #[test]
+    fn web_login_publishes_symbol() {
+        let mut s = Q3dServer::new(Q3dConfig::default(), 1);
+        let (pw0, pw1, sym0, sym1) = (g(10), g(11), g(20), g(21));
+        s.set_login_vars(
+            LoginVars::new([
+                ("password text", 1, pw0, "LoginDetails"),
+                ("password text", 2, pw1, "LoginDetails"),
+                ("symbol text", 1, sym0, "Default"),
+                ("symbol text", 2, sym1, "Default"),
+            ])
+            .unwrap(),
+        );
+        s.player_joined(0xA, "a");
+        s.player_joined(0xB, "b");
+        // both clients register the variables; group names first, like the game
+        for p in [0xA, 0xB] {
+            let mut m = ClientMsg::GroupIdRequest { name: b"Default\0".to_vec() }.encode();
+            m.extend(ClientMsg::GroupIdRequest { name: b"LoginDetails\0".to_vec() }.encode());
+            for x in [pw0, pw1, sym0, sym1] {
+                m.extend(ClientMsg::RequestItemId { guid: x }.encode());
+            }
+            s.receive(p, &m);
+        }
+        s.take_output();
+        // b (slot 2) logged in on the web as symbol FTiy
+        let pw1_id = s.item_index[&pw1];
+        s.receive(0xB, &ClientMsg::GroupData(GroupData { group: 1, entries: vec![(pw1_id, b"ClientBasedLogin\r\nFTiy\0".to_vec())] }).encode());
+        s.tick(0.0, |_| true);
+        let sym1_id = s.item_index[&sym1];
+        let m = msgs(&s.take_output());
+        for p in [0xA, 0xB] {
+            assert!(
+                m.contains(&(p, ServerMsg::GroupData(GroupData { group: 0, entries: vec![(sym1_id, b"FTiy\0".to_vec())] }))),
+                "player {p:x} must get the symbol: {m:?}"
+            );
+        }
+        // a late joiner sees it with the id
+        s.player_joined(0xC, "c");
+        s.take_output();
+        s.receive(0xC, &ClientMsg::RequestItemId { guid: sym1 }.encode());
+        assert!(msgs(&s.take_output()).contains(&(0xC, ServerMsg::ItemData { item: sym1_id, data: b"FTiy\0".to_vec() })));
+        // b leaves: the slot's symbol is forgotten
+        s.player_left(0xB);
+        s.take_output();
+        s.receive(0xC, &ClientMsg::RequestItemId { guid: sym1 }.encode());
+        assert!(!msgs(&s.take_output()).iter().any(|(_, x)| matches!(x, ServerMsg::ItemData { .. })));
+        // anything else in the password variable is just relayed
+        assert_eq!(client_based_login(b"no pass\0"), None);
+        assert_eq!(client_based_login(b"ClientBasedLogin\nAbCd\0"), Some(b"AbCd".to_vec()));
+    }
+
+    #[test]
+    fn world_state_set_broadcast_and_record() {
+        let mut s = Q3dServer::new(Q3dConfig::default(), 1);
+        let graves = g(40);
+        s.set_world_vars(vec![WorldVar { name: "graves".into(), guid: graves, kind: ValueKind::Text, group: b"Default".to_vec() }]);
+        s.restore_world(graves, b"old\0".to_vec());
+        s.player_joined(0xA, "a");
+        s.take_output();
+        // a joining client registering the variable gets the restored value
+        s.receive(0xA, &ClientMsg::RequestItemId { guid: graves }.encode());
+        let id = s.item_index[&graves];
+        assert!(msgs(&s.take_output()).contains(&(0xA, ServerMsg::ItemData { item: id, data: b"old\0".to_vec() })));
+        assert!(s.take_world_changes().is_empty(), "restoring is not a change");
+        // console set: pushed to players and recorded for persistence
+        let v = ValueKind::Text.encode(r"a\r\nb").unwrap();
+        assert_eq!(v, b"a\r\nb\0");
+        assert!(s.set_world(graves, v.clone()));
+        s.tick(0.0, |_| true);
+        assert!(msgs(&s.take_output()).iter().any(|(d, m)| *d == 0xA && matches!(m, ServerMsg::GroupData(g) if g.entries == vec![(id, v.clone())])));
+        assert_eq!(s.take_world_changes(), vec![(graves, v.clone())]);
+        // a client writing it is recorded too
+        s.receive(0xA, &ClientMsg::GroupData(GroupData { group: 0, entries: vec![(id, b"c\0".to_vec())] }).encode());
+        assert_eq!(s.take_world_changes(), vec![(graves, b"c\0".to_vec())]);
+        assert_eq!(s.value_of(&graves), Some(&b"c\0"[..]));
+        // value codecs
+        assert_eq!(ValueKind::Value.display(&ValueKind::Value.encode("2").unwrap()), "2");
+        assert!(ValueKind::Matrix.encode("1 2 3").is_err());
+        assert_eq!(ValueKind::Matrix.encode(&["0"; 16].join(",")).unwrap().len(), 64);
+    }
+
+    #[test]
+    fn hostile_input_does_not_panic() {
+        let mut s = Q3dServer::new(Q3dConfig::default(), 1);
+        s.player_joined(0xA, "a");
+        let mut x: u32 = 99;
+        for _ in 0..5000 {
+            let mut b = Vec::new();
+            for _ in 0..(x % 40) {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                b.push(x as u8);
+            }
+            // make some of them look like framed messages
+            if x % 3 == 0 && b.len() > 5 {
+                let l = (b.len() - 5) as u32;
+                b[..4].copy_from_slice(&l.to_le_bytes());
+                b[4] = (x % 17) as u8;
+            }
+            s.receive(0xA, &b);
+            s.receive(0x77, &b); // unknown player
+        }
+        s.tick(0.0, |_| true);
+    }
+}

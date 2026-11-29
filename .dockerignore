@@ -1,0 +1,8 @@
+target
+captures
+serve
+docker-data
+logs
+*.sqlite
+tef.toml
+.git

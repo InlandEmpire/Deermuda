@@ -1,0 +1,537 @@
+﻿//! Whole sessions against the sans-IO server with simulated DirectPlay clients that speak exactly the frames the
+//! real dpnet.dll client sends (see the oracle runs in docs/PROTOCOL.md). Time is simulated.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use tef_proto::dpl8::frame::{cmd, ctl, op, sackf};
+use tef_proto::dpl8::{ConnectFrame, CoreMsg, DataFrame, EnumPacket, EnumQuery, Frame, Masks, Packet, SackFrame};
+use tef_proto::q3d::{self, ClientMsg, GroupData, ServerMsg};
+use tef_proto::{Guid, TEF_APP_GUID};
+use tef_server::dplay::HostConfig;
+use tef_server::q3d_server::Q3dConfig;
+use tef_server::server::Server;
+
+struct Sim {
+    t0: Instant,
+    now: Instant,
+    server: Server,
+    clients: HashMap<SocketAddr, Client>,
+    /// drop(direction_is_to_client, datagram index in that direction) -> bool
+    drop: Box<dyn FnMut(bool, usize, &[u8]) -> bool>,
+    sent_to_clients: usize,
+    sent_to_server: usize,
+    wire: VecDeque<(bool, SocketAddr, Vec<u8>)>,
+}
+
+struct Client {
+    addr: SocketAddr,
+    name: String,
+    session_id: u32,
+    next_seq: u8,
+    next_rx: u8,
+    connected: bool,
+    enum_names: Vec<String>,
+    c2: Option<tef_proto::dpl8::core::SendConnectInfo>,
+    reasm: Option<(bool, Vec<u8>)>,
+    app: Vec<Vec<u8>>,
+    core: Vec<CoreMsg>,
+    unacked: Vec<(u8, Vec<u8>)>,
+    acked_upto: u8,
+    got_end_stream: bool,
+    ooo: HashMap<u8, DataFrame>,
+}
+
+impl Client {
+    fn new(port: u16, name: &str) -> Client {
+        Client {
+            addr: SocketAddr::from(([10, 0, 0, 2], port)),
+            name: name.into(),
+            session_id: 0x1000_0000 + port as u32,
+            next_seq: 0,
+            next_rx: 0,
+            connected: false,
+            enum_names: vec![],
+            c2: None,
+            reasm: None,
+            app: vec![],
+            core: vec![],
+            unacked: vec![],
+            acked_upto: 0,
+            got_end_stream: false,
+            ooo: HashMap::new(),
+        }
+    }
+
+    fn data_frame(&mut self, payload: Vec<u8>, extra_cmd: u8, control: u8) -> Vec<u8> {
+        let f = Frame::Data(DataFrame {
+            command: cmd::DATA | cmd::RELIABLE | cmd::SEQUENTIAL | cmd::POLL | extra_cmd,
+            control,
+            seq: self.next_seq,
+            nrcv: self.next_rx,
+            masks: Masks::default(),
+            payload,
+        })
+        .encode();
+        self.unacked.push((self.next_seq, f.clone()));
+        self.next_seq = self.next_seq.wrapping_add(1);
+        f
+    }
+
+    /// Like the real stack: fragments of 1356 bytes, NEW on the first, END on the last.
+    fn message(&mut self, data: &[u8], core: bool) -> Vec<Vec<u8>> {
+        let chunks: Vec<&[u8]> = data.chunks(1356).collect();
+        let n = chunks.len();
+        let mut v = Vec::new();
+        for (i, c) in chunks.into_iter().enumerate() {
+            let mut x = if core { cmd::USER_1 } else { 0 };
+            if i == 0 {
+                x |= cmd::NEW_MSG;
+            }
+            if i + 1 == n {
+                x |= cmd::END_MSG;
+            }
+            v.push(self.data_frame(c.to_vec(), x, 0));
+        }
+        v
+    }
+
+    fn sack(&self) -> Vec<u8> {
+        Frame::Sack(SackFrame {
+            command: cmd::CFRAME,
+            flags: sackf::RESPONSE,
+            retry: 0,
+            nseq: self.next_seq,
+            nrcv: self.next_rx,
+            timestamp: 0,
+            masks: Masks::from_sacked(self.next_rx, self.ooo.keys().copied()),
+        })
+        .encode()
+    }
+
+    /// Process a datagram from the server; returns datagrams to send back.
+    fn on_datagram(&mut self, b: &[u8]) -> Vec<Vec<u8>> {
+        let mut reply = vec![];
+        match Packet::decode(b).expect("server sent undecodable datagram") {
+            Packet::Enum(EnumPacket::Response(r)) => {
+                assert_eq!(r.app_guid, TEF_APP_GUID);
+                self.enum_names.push(r.session_name);
+            }
+            Packet::Enum(_) => panic!("server sent an enum query"),
+            Packet::Frame(Frame::Connect(c)) => {
+                assert_eq!(c.op, op::CONNECTED);
+                assert_eq!(c.session_id, self.session_id);
+                if !self.connected {
+                    self.connected = true;
+                    reply.push(Frame::Connect(ConnectFrame { command: cmd::CFRAME, op: op::CONNECTED, msg_id: 1, rsp_id: c.msg_id, version: c.version, session_id: self.session_id, timestamp: 0 }).encode());
+                    reply.push(self.data_frame(self.session_id.to_le_bytes().to_vec(), cmd::NEW_MSG | cmd::END_MSG, ctl::KEEPALIVE));
+                    let c1 = CoreMsg::PlayerConnectInfo(tef_proto::dpl8::core::PlayerConnectInfo {
+                        flags: 2,
+                        dnet_version: 7,
+                        name: self.name.clone(),
+                        password: None,
+                        instance_guid: Guid::ZERO,
+                        app_guid: TEF_APP_GUID,
+                    })
+                    .encode();
+                    reply.extend(self.message(&c1, true));
+                }
+            }
+            Packet::Frame(Frame::Sack(s)) => self.on_ack(s.nrcv),
+            Packet::Frame(Frame::Data(d)) => {
+                self.on_ack(d.nrcv);
+                let poll = d.has(cmd::POLL);
+                let dist = d.seq.wrapping_sub(self.next_rx);
+                if dist == 0 {
+                    self.accept(d, &mut reply);
+                    while let Some(f) = self.ooo.remove(&self.next_rx) {
+                        self.accept(f, &mut reply);
+                    }
+                } else if dist < 64 {
+                    self.ooo.insert(d.seq, d);
+                }
+                if poll || !self.ooo.is_empty() {
+                    reply.push(self.sack());
+                }
+            }
+            Packet::Frame(Frame::OtherControl { .. }) => panic!("unexpected control frame"),
+        }
+        reply
+    }
+
+    fn on_ack(&mut self, nrcv: u8) {
+        self.acked_upto = nrcv;
+        self.unacked.retain(|(s, _)| !(1..=128).contains(&nrcv.wrapping_sub(*s)));
+    }
+
+    fn accept(&mut self, d: DataFrame, reply: &mut Vec<Vec<u8>>) {
+        self.next_rx = self.next_rx.wrapping_add(1);
+        if d.ctl(ctl::KEEPALIVE) {
+            assert_eq!(d.payload, self.session_id.to_le_bytes());
+            return;
+        }
+        if d.ctl(ctl::END_STREAM) {
+            self.got_end_stream = true;
+            return;
+        }
+        let core = d.has(cmd::USER_1);
+        let end = d.has(cmd::END_MSG);
+        if d.has(cmd::NEW_MSG) {
+            assert!(self.reasm.is_none(), "server started a message inside another");
+            self.reasm = Some((core, d.payload));
+        } else {
+            self.reasm.as_mut().expect("continuation without start").1.extend_from_slice(&d.payload);
+        }
+        if end {
+            let (core, data) = self.reasm.take().unwrap();
+            if core {
+                let m = CoreMsg::decode(&data).expect("bad core message from server");
+                if let CoreMsg::SendConnectInfo(s) = &m {
+                    self.c2 = Some(s.clone());
+                    let c3 = CoreMsg::AckConnectInfo.encode();
+                    reply.extend(self.message(&c3, true));
+                }
+                self.core.push(m);
+            } else {
+                self.app.push(data);
+            }
+        }
+    }
+
+    fn server_msgs(&self) -> Vec<ServerMsg> {
+        self.app
+            .iter()
+            .flat_map(|d| q3d::split(d).into_iter().map(|r| r.expect("server sent truncated q3d")).map(|(t, x)| ServerMsg::decode(t, x).unwrap()).collect::<Vec<_>>())
+            .collect()
+    }
+}
+
+impl Sim {
+    fn new() -> Sim {
+        let t0 = Instant::now();
+        Sim {
+            t0,
+            now: t0,
+            server: Server::new(HostConfig { session_name: "sim".into(), ..HostConfig::default() }, Q3dConfig::default(), t0, Guid([3; 16])),
+            clients: HashMap::new(),
+            drop: Box::new(|_, _, _| false),
+            sent_to_clients: 0,
+            sent_to_server: 0,
+            wire: VecDeque::new(),
+        }
+    }
+
+    fn add(&mut self, port: u16, name: &str) -> SocketAddr {
+        let c = Client::new(port, name);
+        let a = c.addr;
+        self.clients.insert(a, c);
+        a
+    }
+
+    fn to_server(&mut self, from: SocketAddr, b: Vec<u8>) {
+        self.wire.push_back((false, from, b));
+    }
+
+    /// Deliver everything in flight (both directions) until quiet, then advance time by `step`.
+    fn run(&mut self, total: Duration, step: Duration) {
+        let end = self.now + total;
+        loop {
+            let mut guard = 0;
+            while let Some((to_client, addr, b)) = self.wire.pop_front() {
+                guard += 1;
+                assert!(guard < 200_000, "livelock");
+                if to_client {
+                    let i = self.sent_to_clients;
+                    self.sent_to_clients += 1;
+                    if (self.drop)(true, i, &b) {
+                        continue;
+                    }
+                    let Some(c) = self.clients.get_mut(&addr) else { continue };
+                    for r in c.on_datagram(&b) {
+                        self.wire.push_back((false, addr, r));
+                    }
+                } else {
+                    let i = self.sent_to_server;
+                    self.sent_to_server += 1;
+                    if (self.drop)(false, i, &b) {
+                        continue;
+                    }
+                    let mut out = Vec::new();
+                    self.server.datagram(self.now, addr, &b, &mut out);
+                    for (a, d) in out {
+                        self.wire.push_back((true, a, d));
+                    }
+                }
+            }
+            if self.now >= end {
+                break;
+            }
+            self.now += step;
+            let mut out = Vec::new();
+            self.server.tick(self.now, &mut out);
+            for (a, d) in out {
+                self.wire.push_back((true, a, d));
+            }
+            // clients retransmit unacked frames every 100 ms of simulated time
+            if (self.now - self.t0).as_millis() % 100 < step.as_millis() {
+                let resend: Vec<(SocketAddr, Vec<u8>)> =
+                    self.clients.values().flat_map(|c| c.unacked.iter().map(move |(_, f)| (c.addr, f.clone()))).collect();
+                for (a, f) in resend {
+                    let mut f = f;
+                    f[1] |= ctl::RETRY;
+                    self.wire.push_back((false, a, f));
+                }
+            }
+        }
+    }
+
+    fn connect(&mut self, a: SocketAddr) {
+        let q = EnumPacket::Query(EnumQuery { enum_payload: 0x1234, app_guid: Some(TEF_APP_GUID), app_data: vec![] }).encode();
+        self.to_server(a, q);
+        let sid = self.clients[&a].session_id;
+        let c = Frame::Connect(ConnectFrame { command: cmd::CFRAME | cmd::POLL, op: op::CONNECT, msg_id: 0, rsp_id: 0, version: 0x0001_0006, session_id: sid, timestamp: 0 }).encode();
+        self.to_server(a, c);
+        self.run(Duration::from_millis(200), Duration::from_millis(10));
+    }
+
+    fn send_app(&mut self, a: SocketAddr, data: &[u8]) {
+        let frames = self.clients.get_mut(&a).unwrap().message(data, false);
+        for f in frames {
+            self.to_server(a, f);
+        }
+    }
+
+    fn c(&self, a: SocketAddr) -> &Client {
+        &self.clients[&a]
+    }
+}
+
+fn guid(n: u8) -> Guid {
+    let mut g = [n; 16];
+    g[0] = 0xAA;
+    Guid(g)
+}
+
+#[test]
+fn handshake_and_welcome() {
+    let mut s = Sim::new();
+    let a = s.add(2302, "alpha");
+    s.connect(a);
+    let c = s.c(a);
+    assert_eq!(c.enum_names, vec!["sim".to_string()]);
+    let c2 = c.c2.as_ref().expect("no SEND_CONNECT_INFO");
+    assert_eq!(c2.app_guid, TEF_APP_GUID);
+    assert_eq!(c2.entries.len(), 2);
+    assert_eq!(c2.entries[1].name, "alpha");
+    assert_eq!(c2.entries[1].dpnid, c2.dpnid);
+    let m = c.server_msgs();
+    assert!(m.contains(&ServerMsg::PlayerNumber { index: 1, dpnid: c2.dpnid }), "{m:?}");
+    assert!(m.contains(&ServerMsg::PlayerCount(63)));
+    assert!(m.contains(&ServerMsg::PlayerState { index: 0, active: true }), "slot 0 = server, always active");
+    assert!(m.contains(&ServerMsg::PlayerState { index: 1, active: true }));
+    assert!(m.iter().any(|x| matches!(x, ServerMsg::Time(_))));
+    assert!(c.unacked.is_empty(), "server left client frames unacked");
+    assert_eq!(s.server.host.player_count(), 1);
+}
+
+#[test]
+fn ping_gets_process_completion() {
+    let mut s = Sim::new();
+    let a = s.add(2302, "alpha");
+    s.connect(a);
+    let e0 = CoreMsg::ReqProcessCompletion { handle: 0x0100_0003, data: ClientMsg::Ping.encode() }.encode();
+    let frames = s.clients.get_mut(&a).unwrap().message(&e0, true);
+    for f in frames {
+        s.to_server(a, f);
+    }
+    s.run(Duration::from_millis(50), Duration::from_millis(10));
+    assert!(s.c(a).core.contains(&CoreMsg::ProcessCompletion { handle: 0x0100_0003 }));
+}
+
+#[test]
+fn two_players_see_each_other() {
+    let mut s = Sim::new();
+    let a = s.add(2302, "alpha");
+    let b = s.add(2303, "bravo");
+    s.connect(a);
+    s.connect(b);
+    // b's join (slot 2) is announced to a (slot 1)
+    assert!(s.c(a).server_msgs().contains(&ServerMsg::PlayerState { index: 2, active: true }));
+    // both register the same three item GUIDs, the way the game registers every slot's variables
+    for x in [a, b] {
+        let mut m = Vec::new();
+        for n in 1..=3 {
+            m.extend(ClientMsg::RequestItemId { guid: guid(n) }.encode());
+        }
+        s.send_app(x, &m);
+    }
+    s.run(Duration::from_millis(50), Duration::from_millis(10));
+    for x in [a, b] {
+        let ids: Vec<_> = s.c(x).server_msgs().into_iter().filter_map(|m| if let ServerMsg::ItemId { guid, item } = m { Some((guid, item)) } else { None }).collect();
+        assert_eq!(ids, vec![(guid(1), 1), (guid(2), 2), (guid(3), 3)]);
+    }
+    // a moves: publishes a 64-byte transform for item 1, ten times
+    for i in 0..10u8 {
+        let g = ClientMsg::GroupData(GroupData { group: 0, entries: vec![(1, vec![i; 64])] });
+        s.send_app(a, &g.encode());
+        s.run(Duration::from_millis(30), Duration::from_millis(10));
+    }
+    let seen: Vec<Vec<u8>> = s
+        .c(b)
+        .server_msgs()
+        .into_iter()
+        .filter_map(|m| if let ServerMsg::GroupData(g) = m { Some(g.entries.into_iter().find(|e| e.0 == 1).unwrap().1) } else { None })
+        .collect();
+    assert!(!seen.is_empty());
+    assert_eq!(seen.last().unwrap(), &vec![9u8; 64], "b must end up with a's latest transform");
+    assert!(!s.c(a).server_msgs().iter().any(|m| matches!(m, ServerMsg::GroupData(_))), "a must not get its own updates");
+    // a late joiner gets the current value with the id
+    let c = s.add(2304, "charlie");
+    s.connect(c);
+    s.send_app(c, &ClientMsg::RequestItemId { guid: guid(1) }.encode());
+    s.run(Duration::from_millis(50), Duration::from_millis(10));
+    let m = s.c(c).server_msgs();
+    let i = m.iter().position(|x| *x == ServerMsg::ItemId { guid: guid(1), item: 1 }).unwrap();
+    assert_eq!(m[i + 1], ServerMsg::ItemData { item: 1, data: vec![9; 64] });
+}
+
+#[test]
+fn fragmentation_both_ways() {
+    let mut s = Sim::new();
+    let a = s.add(2302, "alpha");
+    let b = s.add(2303, "bravo");
+    s.connect(a);
+    s.connect(b);
+    // a 6000-byte group message (5 frames) from a; the server must reassemble it and relay to b (5 frames back)
+    let big: Vec<u8> = (0..6000u32).map(|i| (i * 7 + 3) as u8).collect();
+    let g = ClientMsg::GroupData(GroupData { group: 1, entries: vec![(5, big.clone())] });
+    s.send_app(a, &g.encode());
+    s.run(Duration::from_millis(100), Duration::from_millis(10));
+    let got: Vec<_> = s.c(b).server_msgs().into_iter().filter_map(|m| if let ServerMsg::GroupData(g) = m { Some(g) } else { None }).collect();
+    assert_eq!(got, vec![GroupData { group: 1, entries: vec![(5, big)] }]);
+}
+
+#[test]
+fn survives_packet_loss() {
+    let mut s = Sim::new();
+    // drop every 4th datagram in both directions, except the very first enum/connect exchange
+    s.drop = Box::new(|_, i, _| i > 3 && i % 4 == 0);
+    let a = s.add(2302, "alpha");
+    let b = s.add(2303, "bravo");
+    s.connect(a);
+    s.connect(b);
+    s.run(Duration::from_secs(3), Duration::from_millis(10));
+    assert_eq!(s.server.host.player_count(), 2, "both players must get in despite loss");
+    for n in 0..20u8 {
+        let g = ClientMsg::GroupData(GroupData { group: 0, entries: vec![(1, vec![n; 16])] });
+        s.send_app(a, &g.encode());
+        s.run(Duration::from_millis(40), Duration::from_millis(10));
+    }
+    s.run(Duration::from_secs(3), Duration::from_millis(10));
+    let last = s.c(b).server_msgs().into_iter().filter_map(|m| if let ServerMsg::GroupData(g) = m { Some(g.entries[0].1.clone()) } else { None }).last();
+    assert_eq!(last, Some(vec![19u8; 16]));
+    assert!(s.c(a).unacked.is_empty() && s.c(b).unacked.is_empty());
+}
+
+#[test]
+fn graceful_disconnect_frees_slot() {
+    let mut s = Sim::new();
+    let a = s.add(2302, "alpha");
+    let b = s.add(2303, "bravo");
+    s.connect(a);
+    s.connect(b);
+    let end = s.clients.get_mut(&b).unwrap().data_frame(vec![], cmd::NEW_MSG | cmd::END_MSG, ctl::END_STREAM);
+    s.to_server(b, end);
+    s.run(Duration::from_millis(200), Duration::from_millis(10));
+    assert!(s.c(b).got_end_stream, "server must answer END_STREAM with its own");
+    assert_eq!(s.server.host.player_count(), 1);
+    let m = s.c(a).server_msgs();
+    assert!(m.contains(&ServerMsg::PlayerState { index: 2, active: false }));
+    assert!(m.contains(&ServerMsg::PlayerLeft(63)));
+}
+
+#[test]
+fn silent_client_times_out() {
+    let mut s = Sim::new();
+    let a = s.add(2302, "alpha");
+    s.connect(a);
+    s.drop = Box::new(|to_client, _, _| to_client); // the client vanished
+    s.run(Duration::from_secs(80), Duration::from_millis(50));
+    assert_eq!(s.server.host.player_count(), 0);
+}
+
+#[test]
+fn client_reconnect_with_new_session_replaces_old() {
+    let mut s = Sim::new();
+    let a = s.add(2302, "alpha");
+    s.connect(a);
+    // the game crashed and restarted on the same port
+    s.clients.insert(a, Client { session_id: 0x5555_0000, ..Client::new(2302, "alpha") });
+    s.connect(a);
+    assert_eq!(s.server.host.player_count(), 1);
+    assert!(s.c(a).c2.is_some());
+}
+
+#[test]
+fn garbage_never_panics() {
+    let mut s = Sim::new();
+    let a = s.add(2302, "alpha");
+    s.connect(a);
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    for i in 0..30_000 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let len = (x % 48) as usize;
+        let mut b: Vec<u8> = (0..len).map(|k| (x >> (k % 8 * 8)) as u8 ^ k as u8).collect();
+        if i % 2 == 0 && !b.is_empty() {
+            b[0] = [0x00, 0x3f, 0x7f, 0x80, 0x88, 0x37][i % 6];
+        }
+        let from = if i % 3 == 0 { a } else { SocketAddr::from(([10, 0, 0, 1], 4000 + (i % 50) as u16)) };
+        let mut out = Vec::new();
+        s.server.datagram(s.now, from, &b, &mut out);
+        if i % 100 == 0 {
+            s.now += Duration::from_millis(7);
+            s.server.tick(s.now, &mut out);
+        }
+    }
+}
+
+/// The login handshake with the *real* network variable GUIDs from the installed game (skipped if not installed).
+#[test]
+fn web_login_with_real_game_variables() {
+    let dir = std::path::Path::new(r"C:\Program Files (x86)\Tale of Tales\The Endless Forest 3");
+    let Ok(lv) = tef_server::run::load_login_vars(dir) else { return };
+    let vars = tef_cgr::load_network_vars(dir).unwrap();
+    let find = |col: &str, row: u32| vars.iter().find(|v| v.table == "PlayerData" && v.column == col && v.row == row).unwrap().clone();
+    let mut s = Sim::new();
+    s.server.q3d.set_login_vars(lv);
+    let a = s.add(2302, "alpha");
+    let b = s.add(2303, "bravo");
+    s.connect(a);
+    s.connect(b); // bravo = slot 2 (slot 0 is the server's)
+    let (pw, sym) = (find("password text", 2), find("symbol text", 2));
+    assert_eq!(pw.group, "LoginDetails");
+    for x in [a, b] {
+        let mut m = ClientMsg::GroupIdRequest { name: b"Default\0".to_vec() }.encode();
+        m.extend(ClientMsg::GroupIdRequest { name: b"LoginDetails\0".to_vec() }.encode());
+        m.extend(ClientMsg::RequestItemId { guid: pw.guid }.encode());
+        m.extend(ClientMsg::RequestItemId { guid: sym.guid }.encode());
+        s.send_app(x, &m);
+    }
+    s.run(Duration::from_millis(50), Duration::from_millis(10));
+    let ids: Vec<_> = s.c(b).server_msgs().into_iter().filter_map(|m| if let ServerMsg::ItemId { guid, item } = m { Some((guid, item)) } else { None }).collect();
+    let pw_id = ids.iter().find(|x| x.0 == pw.guid).unwrap().1;
+    let sym_id = ids.iter().find(|x| x.0 == sym.guid).unwrap().1;
+    let groups: Vec<_> = s.c(b).server_msgs().into_iter().filter_map(|m| if let ServerMsg::GroupId { index, name } = m { Some((index, name)) } else { None }).collect();
+    let login_group = groups.iter().find(|g| g.1 == b"LoginDetails\0").unwrap().0 as u16;
+    // what the client sends after logingetdata.php answered with symbol "FTiy"
+    let g = ClientMsg::GroupData(GroupData { group: login_group, entries: vec![(pw_id, b"ClientBasedLogin\r\nFTiy\0".to_vec())] });
+    s.send_app(b, &g.encode());
+    s.run(Duration::from_millis(100), Duration::from_millis(10));
+    for x in [a, b] {
+        let got = s.c(x).server_msgs().into_iter().any(|m| matches!(&m, ServerMsg::GroupData(g) if g.entries.contains(&(sym_id, b"FTiy\0".to_vec()))));
+        assert!(got, "{} must see bravo's symbol", s.c(x).name);
+    }
+}

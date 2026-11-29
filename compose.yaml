@@ -1,0 +1,20 @@
+﻿# docker compose up -d --build      (see docs/DOCKER.md)
+services:
+  tef:
+    build: .
+    image: tef-server:latest
+    container_name: tef-server
+    restart: unless-stopped
+    ports:
+      - "80:8080/tcp"       # tale-of-tales.com bootstrap + login (clients' hosts file points here)
+      - "25857:25857/udp"   # DirectPlay
+    environment:
+      # Address the game clients should connect to (this Docker host's LAN IP). Required.
+      TEF_SERVER_IP: "192.168.1.50"   # replace with your host's LAN IP
+    volumes:
+      - ./docker-data:/data
+      # The game install, read-only (only engine/network/Common/networkValues.cgr is read). Adjust the path.
+      - "C:/Program Files (x86)/Tale of Tales/The Endless Forest 3:/game:ro"
+    # keep stdin open so `docker attach tef-server` reaches the server console (detach: Ctrl+P, Ctrl+Q)
+    stdin_open: true
+    tty: true

@@ -1,0 +1,16 @@
+﻿[workspace]
+resolver = "2"
+members = ["crates/tef-proto", "crates/tef-cgr", "crates/tef-server", "crates/tef-capture"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "time", "sync", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

@@ -1,0 +1,26 @@
+# build output
+/target/
+
+# local captures: contain machine identifiers (computer name, LAN addresses) - never publish
+/captures/
+*.etl
+*.pcapng
+
+# game data and Tale of Tales service files copied from the client's cache by tools/setup-serve.ps1
+/serve/
+/docker-data/
+
+# local server state
+tef.toml
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+/logs/
+*.log
+
+# editor / assistant local settings
+.claude/settings.local.json
+.vscode/
+.idea/
+PROMPT.md

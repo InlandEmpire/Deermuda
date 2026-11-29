@@ -1,0 +1,39 @@
+# tef-server configuration inside the container (copied to /etc/tef/tef.toml). Paths refer to the container.
+# Override the address clients connect to with the TEF_SERVER_IP environment variable (compose.yaml).
+
+[server]
+session_name = "tef-emulator"
+host_player_name = "tef-server"
+dump = false
+dump_messages = false
+log_file = "/data/logs/tef-server.log"
+
+[udp]
+bind = "0.0.0.0"
+port = 25857
+# Docker's port forwarding hides the client's real address, so "this machine only" can't be checked in here.
+# Restrict access with the host firewall / the published ports instead.
+allow_lan = true
+
+[http]
+enabled = true
+bind = "0.0.0.0:8080"
+# Must contain TheEndlessForest/patches/WebInterface3.4.cgr, WebBasedObjects3.4.cgr, News.cgr and
+# register/ticket.txt (tools\setup-serve.ps1 -Dest docker-data\serve).
+root = "/data/serve"
+# What patches/server_ip.txt answers: the address of the Docker host as the game clients see it.
+server_ip = ""
+
+[q3d]
+player_control_updates = true
+time_offset = 0.0
+slots = 63
+
+[accounts]
+enabled = true
+db = "/data/tef-accounts.sqlite"
+auto_register = true
+
+[game]
+# The game install mounted read-only (only engine/network/Common/networkValues.cgr is read).
+dir = "/game"
