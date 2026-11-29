@@ -11,8 +11,9 @@ Wants=network-online.target
 [Container]
 Image=localhost/tef-server:0.3.0
 ContainerName=tef-server
-# 8080: login (clients use host:8080 in tef-modder); 25857/udp: the game
-PublishPort=8080:8080/tcp
+# 8857 on the host -> 8080 in the container: login (clients use host:8857 in tef-modder); 25857/udp: the game
+# (any free host port works for login; 25857/udp is fixed by the game)
+PublishPort=8857:8080/tcp
 PublishPort=25857:25857/udp
 # what patches/server_ip.txt answers (only needed for online-mode / hosts-file clients)
 Environment=TEF_SERVER_IP=

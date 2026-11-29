@@ -35,8 +35,9 @@ Optional, for unpatched clients (hosts-file redirect) or tef-modder's "bootstrap
 
 ## Fedora with Podman (rootless)
 Podman builds and runs the same `Dockerfile`. Four differences from Docker matter here:
-- **No root.** The container runs as your user. Ports below 1024 aren't allowed, so login uses **8080**: in
-  tef-modder, enter `<host>:8080`.
+- **No root.** The container runs as your user. Ports below 1024 aren't allowed, so login uses host port **8857**: in
+  tef-modder, enter `<host>:8857`. Any free port works: it maps to 8080 inside the container, which doesn't
+  clash with anything on the host. Check a port is free with `ss -tlnp | grep :8857`. UDP 25857 is fixed by the game.
 - **SELinux.** The data folder is mounted with `:Z`.
 - **File ownership.** The container user (uid 10001) maps to a sub-uid of yours, so the data folder is
   `chown`ed with `podman unshare`.
@@ -69,7 +70,7 @@ podman build -t tef-server:0.3.0 .
 **4. First run, in the foreground with the console.** Type `help`; Ctrl+C stops it:
 ```sh
 podman run --rm -it --name tef-server --init \
-  -p 8080:8080/tcp -p 25857:25857/udp \
+  -p 8857:8080/tcp -p 25857:25857/udp \
   -v ~/tef-emulator/docker-data:/data:Z \
   --read-only --tmpfs /tmp:size=16m --cap-drop=all --security-opt no-new-privileges \
   --memory=512m --cpus=1 --pids-limit=64 --ulimit nofile=4096:4096 \
@@ -80,10 +81,10 @@ Expect `network variables loaded from the game's networkValues.cgr` and `console
 
 **5. Open the ports** (firewalld):
 ```sh
-sudo firewall-cmd --permanent --add-port=8080/tcp --add-port=25857/udp
+sudo firewall-cmd --permanent --add-port=8857/tcp --add-port=25857/udp
 sudo firewall-cmd --reload
 ```
-Forward the same two ports on your router. Then patch a client with tef-modder using `<public address>:8080`
+Forward the same two ports on your router. Then patch a client with tef-modder using `<public address>:8857`
 and log in.
 
 **6. Run it as a service** (starts on boot, restarts on failure). Uses the Quadlet unit in `docker/`:
@@ -107,20 +108,20 @@ Stop with `systemctl --user stop tef-server`.
 - Updating: `git pull`, `podman build -t tef-server:0.3.0 .`, `systemctl --user restart tef-server`. If the
   version number changed, also update `Image=` in the unit and the tag.
 
-**Port 80 instead of 8080** (optional, so clients can enter just the host name):
+**Port 80 instead of 8857** (optional, so clients can enter just the host name):
 ```sh
 echo 'net.ipv4.ip_unprivileged_port_start=80' | sudo tee /etc/sysctl.d/90-unprivileged-port-80.conf
 sudo sysctl --system
 ```
 Then publish `-p 80:8080/tcp` (or `PublishPort=80:8080/tcp` in the unit), and open `80/tcp` in firewalld instead
-of 8080.
+of 8857.
 
 **Client addresses:** Podman's default rootless networking on current Fedora (pasta) keeps the players' real
 addresses, which the per-address limits rely on. Check the log: `web login ok ... ip=` should show their public
 IPs. If they all show the same private address, run with `--network=host`, or `Network=host` in the unit.
 
 `podman compose up -d --build` with `compose.yaml` also works if `podman-compose` is installed (`sudo dnf install
-podman-compose`). Run it as `TEF_HTTP_PORT=8080 podman compose up -d --build`, because rootless can't publish
+podman-compose`). Run it as `TEF_HTTP_PORT=8857 podman compose up -d --build`, because rootless can't publish
 port 80.
 
 ## Opening it to the internet
