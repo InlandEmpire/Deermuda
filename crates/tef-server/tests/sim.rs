@@ -1,4 +1,4 @@
-﻿//! Whole sessions against the sans-IO server with simulated DirectPlay clients that speak exactly the frames the
+//! Whole sessions against the sans-IO server with simulated DirectPlay clients that speak exactly the frames the
 //! real dpnet.dll client sends (see the oracle runs in docs/PROTOCOL.md). Time is simulated.
 
 use std::collections::{HashMap, VecDeque};
@@ -564,16 +564,16 @@ fn web_login_with_production_setup() {
     let ids: HashMap<Guid, u16> = s.c(a).server_msgs().into_iter().filter_map(|m| if let ServerMsg::ItemId { guid, item } = m { Some((guid, item)) } else { None }).collect();
     let groups: Vec<_> = s.c(a).server_msgs().into_iter().filter_map(|m| if let ServerMsg::GroupId { index, name } = m { Some((index, name)) } else { None }).collect();
     let login_group = groups.iter().find(|g| g.1 == b"LoginDetails\0").unwrap().0 as u16;
-    // the web login (logingetdata.php) issued the token for "GoXM"
-    tokens.issue(Instant::now(), "GoXM");
+    // the web login (logingetdata.php) issued the token for "AbCd"
+    tokens.issue(Instant::now(), "AbCd");
     // "Finalize Login cc": Login Request Signal 1, password text, login text
     let g = ClientMsg::GroupData(GroupData {
         group: login_group,
-        entries: vec![(ids[&signal.guid], 1f32.to_le_bytes().to_vec()), (ids[&pw.guid], b"ClientBasedLogin\r\nGoXM\0".to_vec()), (ids[&login.guid], b"asdf\0".to_vec())],
+        entries: vec![(ids[&signal.guid], 1f32.to_le_bytes().to_vec()), (ids[&pw.guid], b"ClientBasedLogin\r\nAbCd\0".to_vec()), (ids[&login.guid], b"fawn\0".to_vec())],
     });
     s.send_app(a, &g.encode());
     s.run(Duration::from_millis(100), Duration::from_millis(10));
-    let got = s.c(a).server_msgs().into_iter().any(|m| matches!(&m, ServerMsg::GroupData(g) if g.entries.contains(&(ids[&sym.guid], b"GoXM\0".to_vec()))));
+    let got = s.c(a).server_msgs().into_iter().any(|m| matches!(&m, ServerMsg::GroupData(g) if g.entries.contains(&(ids[&sym.guid], b"AbCd\0".to_vec()))));
     assert!(got, "the symbol must be published");
 }
 

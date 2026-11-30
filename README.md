@@ -10,7 +10,7 @@ play online again: on one machine, on a LAN, or (eventually) on a small hosted s
 > This is an independent, unofficial fan project for preservation and interoperability. It is **not affiliated with
 > or endorsed by Tale of Tales**. It contains no game files or assets; you need your own installed copy of the game.
 
-**Status: 0.3.0, early.** With the real client against this server, it has been verified that:
+**Status: 0.3.2, early.** With the real client against this server, it has been verified that:
 - the client boots (the HTTP bootstrap files are served locally) and connects (DirectPlay 8),
 - you can play as a guest, or log in (local accounts, created on first login by default),
 - two clients on the same PC see each other and move in real time,

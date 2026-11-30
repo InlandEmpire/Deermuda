@@ -74,7 +74,7 @@ podman unshare chown -R 10001:10001 ~/The-Emulated-Forest/docker-data
 **3. Build the image** (it downloads the Rust image and the crates, and takes a few minutes):
 ```sh
 cd ~/The-Emulated-Forest
-podman build -t tef-server:0.3.0 .
+podman build -t tef-server:0.3.2 .
 ```
 
 **4. First run, in the foreground with the console.** Type `help`; Ctrl+C stops it:
@@ -84,7 +84,7 @@ podman run --rm -it --name tef-server --init \
   -v ~/The-Emulated-Forest/docker-data:/data:Z \
   --read-only --tmpfs /tmp:size=16m --cap-drop=all --security-opt no-new-privileges \
   --memory=512m --cpus=1 --pids-limit=64 --ulimit nofile=4096:4096 \
-  localhost/tef-server:0.3.0
+  localhost/tef-server:0.3.2
 ```
 Expect `network variables loaded from the game's networkValues.cgr` and `console ready`. If it stops with
 `cannot read networkValues.cgr`, check step 2 (the path and the `chown`).
@@ -95,7 +95,8 @@ sudo firewall-cmd --permanent --add-port=80/tcp --add-port=25857/udp
 sudo firewall-cmd --reload
 ```
 Forward the same two ports on your router (**TCP 80** and **UDP 25857**). Then patch a client with tef-modder
-using just `<public address>` (no port) and log in.
+using just `<public address>` (no port) and log in. The address can be a host name. If your IP changes, use a DDNS
+name (see step 2 of "Behind nginx").
 
 **6. Run it as a service** (starts on boot, restarts on failure). Uses the Quadlet unit in `docker/`:
 ```sh
@@ -115,45 +116,69 @@ Stop with `systemctl --user stop tef-server`.
 - The interactive console (`who`, `kick`, `power ...`) needs a terminal, which a systemd service doesn't have. For
   a session with the console, stop the service and run step 4 with `-dit` instead of `--rm -it`. Then use
   `podman attach tef-server`, and detach with Ctrl+P, Ctrl+Q.
-- Updating: `git pull`, `podman build -t tef-server:0.3.0 .`, `systemctl --user restart tef-server`. If the
+- Updating: `git pull`, `podman build -t tef-server:0.3.2 .`, `systemctl --user restart tef-server`. If the
   version number changed, also update `Image=` in the unit and the tag.
 
-### Optional: port 80 already used by nginx (web server on the same machine)
-Skip this if nothing else uses port 80: the steps above (tef-server on port 80 itself) are the normal setup and
-need no nginx. If nginx (or another web server) already listens on port 80, tef-server can't take it. Let nginx pass only the
-game's paths (`/TheEndlessForest/...`) to tef-server on a local-only port. Your other sites are not affected.
-Other services such as Matrix, Rails or cloudflared don't need port 80 and are not affected either.
+### Behind nginx (port 80 already used by a web server on the same machine)
+Skip this if nothing else uses port 80: tef-server on port 80 itself (step 0 and steps 4–6 above) needs no nginx.
+If nginx already listens on port 80, tef-server can't take it. Instead, nginx passes only the game's paths
+(`/TheEndlessForest/...`) to tef-server on a port that only this machine can reach. Your other sites and services
+(Matrix, Rails, cloudflared) keep working.
+
+Do steps 1–3 above first (code, game file, build). Skip step 0. Then:
 
 **1. Check who has port 80:**
 ```sh
 sudo ss -tlnp | grep ':80 '
+sudo firewall-cmd --list-all
 ```
-- `nginx` on `0.0.0.0:80` or `*:80` (or `[::]:80`): use this section.
-- Nothing listed: use step 0 above instead (tef-server takes 80 itself).
-- nginx only on `127.0.0.1:80` (sites reached only through cloudflared): port 80 isn't public yet, and the
-  `listen 80;` below makes nginx answer on it publicly too.
+- nginx on `0.0.0.0:80`, `*:80` or `[::]:80`, **and** `http` or `80/tcp` listed by firewall-cmd: nginx already
+  serves port 80 to the internet. Continue with step 2.
+- nginx only on `127.0.0.1:80`, or port 80 not open in the firewall (your sites are reached only through
+  cloudflared): port 80 has been closed until now. Read
+  [Opening port 80 when your sites use cloudflared](#opening-port-80-when-your-sites-use-cloudflared) first.
+- Nothing listed by `ss`: you don't need nginx. Use step 0 and steps 4–6 above.
 
-**2. Run tef-server on a local-only port** (8857 here; any free port). Step 0 isn't needed. `127.0.0.1:` means only
-programs on this machine can reach it, so don't open it in the firewall or the router:
+**2. Choose the address players use.** It goes in three places: tef-modder, the nginx block (step 4) and the
+check (step 8). Either:
+- **your public IP**, if it never changes; or
+- **a host name**, if your IP changes (a dynamic IP from your ISP). Use a DDNS name (DuckDNS, No-IP, your
+  router's DDNS feature, or a record in your own domain kept current by a DDNS client). When the IP changes,
+  players are offline until the record follows (usually minutes). They don't need to patch again. With a raw IP,
+  every player has to re-patch after each change.
+
+  The name must point **straight at your IP**. In Cloudflare that means "DNS only" (grey cloud), not "Proxied":
+  Cloudflare's proxy carries neither the game's UDP nor this old HTTP client. Login works with names (the original
+  game used `www.tale-of-tales.com`). The game hands the name to DirectPlay (Windows' `dpnet.dll`), which looks it
+  up: that was checked with the DirectPlay test client, not yet with the game itself.
+
+**3. Run tef-server on a local-only port** (8857 here; any free port). `127.0.0.1:` means only programs on this
+machine can reach it, so don't open it in the firewall or the router. From the repository folder:
 ```sh
-podman run --rm -it --name tef-server --init \
+cd ~/The-Emulated-Forest
+podman stop tef-server; podman rm tef-server      # an old container, if any ("no such container" is fine)
+podman run -dit --name tef-server --init \
   -p 127.0.0.1:8857:8080/tcp -p 25857:25857/udp \
   -e TEF_TRUSTED_PROXIES=127.0.0.1 \
-  -v ~/tef-emulator/docker-data:/data:Z \
+  -v "$PWD/docker-data:/data:Z" \
   --read-only --tmpfs /tmp:size=16m --cap-drop=all --security-opt no-new-privileges \
   --memory=512m --cpus=1 --pids-limit=64 --ulimit nofile=4096:4096 \
-  localhost/tef-server:0.3.0
+  localhost/tef-server:0.3.2
+podman logs tef-server
+curl -i http://127.0.0.1:8857/TheEndlessForest/
 ```
-(Use your data folder in `-v`.) For the systemd unit, change `PublishPort=80:8080/tcp` to
-`PublishPort=127.0.0.1:8857:8080/tcp` and add `Environment=TEF_TRUSTED_PROXIES=127.0.0.1`.
+The log should show `network variables loaded ...` and `console ready`. curl should get `404` with
+`X-Tef-Server: 0.3.2`. `-dit` keeps it running in the background with its console: `podman attach tef-server`,
+then detach with Ctrl+P, Ctrl+Q. To run it as a service instead (step 6 above), use the two commented
+"behind nginx" lines in the copied unit in place of `PublishPort=80:8080/tcp`.
 
-**3. An nginx server block for the game**, e.g. `/etc/nginx/conf.d/tef.conf`. The game sends `Host: <your IP>`
-(the address you gave tef-modder), so the block matches on that and leaves your other sites alone:
+**4. An nginx block for the game:** `sudo nano /etc/nginx/conf.d/tef.conf`. The game sends the address from step 2
+as `Host`, so this block answers only that name and leaves your other sites alone:
 ```nginx
 server {
     listen 80;
     listen [::]:80;
-    server_name 136.38.247.228;          # the address in tef-modder (your public IP or a DNS-only host name)
+    server_name YOUR_ADDRESS;          # REPLACE with the address from step 2, e.g. tef.example.org or 203.0.113.10
 
     location /TheEndlessForest/ {
         proxy_pass http://127.0.0.1:8857;
@@ -169,30 +194,73 @@ server {
     location / { return 404; }
 }
 ```
-Then reload it:
+No HTTPS, no redirect to HTTPS: the 2012 client only speaks plain HTTP.
+
+**5. Let nginx reach tef-server, then reload nginx:**
 ```sh
+sudo setsebool -P httpd_can_network_connect 1
 sudo nginx -t && sudo systemctl reload nginx
 ```
-- **SELinux** may forbid nginx from connecting to port 8857 (the error log shows `Permission denied` and
-  `connect() to 127.0.0.1:8857 failed`). Allow it with:
-  ```sh
-  sudo setsebool -P httpd_can_network_connect 1
-  ```
-  If you already proxy Synapse or Rails through nginx, this is probably on already.
-- **No HTTPS, no redirect, no Cloudflare for this block.** The 2012 client only speaks plain HTTP. The game
-  connects UDP 25857 to the same address, so it must be your real IP, or a host name that points straight at it
-  ("DNS only", not proxied by Cloudflare, which carries neither plain UDP nor this game).
+The first line is for SELinux, which otherwise forbids nginx to connect to port 8857 (the nginx error log shows
+`Permission denied` and `connect() to 127.0.0.1:8857 failed`). If you already proxy Synapse or Rails through
+nginx, it is probably on already.
 
-**4. Check that the server sees real client addresses.** After a login, the log should show
-`HTTP GET ... client=<player's IP> via=...`. If it shows `peer=<something> ...` without `client=`, the connection from
-nginx came from another address: put the address shown after `peer=` into `TEF_TRUSTED_PROXIES` (comma-separate
-several) and restart. Only programs on this machine can reach the local-only port, so trusting that address is
-safe. Without this, every player counts as one address for the login lockout.
+**6. Test through nginx, on the server.** This uses the machine's LAN address, so nginx treats it like a
+request from outside:
+```sh
+curl -i -H "Host: YOUR_ADDRESS" "http://$(hostname -I | cut -d' ' -f1)/TheEndlessForest/"
+```
+Expect the same `404` with `X-Tef-Server: 0.3.2`. A 404 without that header, or `Empty reply from server`, means
+another block answered: `server_name` doesn't match what you put after `Host:`.
 
-**5. Ports:** the router forwards **TCP 80** (already, if nginx serves sites on it) and **UDP 25857** to this machine.
-The firewall needs `80/tcp` (usually already open for nginx) and `25857/udp`. In tef-modder, enter just
-`136.38.247.228`. Check from Windows with `tools\check-server.ps1 -Server 136.38.247.228`: it should report
-`tef-server 0.3.0 behind nginx`.
+**7. Firewall and router:**
+```sh
+sudo firewall-cmd --permanent --add-port=80/tcp --add-port=25857/udp
+sudo firewall-cmd --permanent --remove-port=8857/tcp    # only if you opened it earlier ("not enabled" is fine)
+sudo firewall-cmd --reload
+```
+On the router, forward **TCP 80** and **UDP 25857** to this machine, and delete any 8857 rule.
+
+**8. Patch and check.** In tef-modder, enter the address from step 2, **without a port**. From a Windows PC
+outside your network (see the hairpin note under Troubleshooting):
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\check-server.ps1 -Server YOUR_ADDRESS
+```
+It should report `tef-server 0.3.2 behind nginx` and that the game server answered.
+
+**9. Check that the server sees real client addresses.** Watch `podman logs -f tef-server` while someone logs in.
+Each request should show `client=<player's IP> via=...`. If it shows `peer=<something>` without `client=`, the
+connection from nginx came from another address: put the address shown after `peer=` into `TEF_TRUSTED_PROXIES`
+(comma-separate several) and restart. Only programs on this machine can reach the local-only port, so trusting
+that address is safe. Without this, every player counts as one address for the login lockout.
+
+#### Opening port 80 when your sites use cloudflared
+If your sites are only reached through a Cloudflare tunnel, opening port 80 makes nginx reachable directly at your
+IP for the first time, skipping Cloudflare. Anyone can then send a request to your IP with one of your domain names
+as `Host`, and nginx serves that site directly if its block has a plain `listen 80;`. That gets past Cloudflare's
+protections, such as rate limits, the firewall rules and Access logins. Close that before step 7:
+1. **See where cloudflared sends traffic:** the `service:` lines in `/etc/cloudflared/config.yml`, or the tunnel's
+   Public Hostnames in the Cloudflare dashboard. Sites sent straight to an app port (e.g. `http://localhost:8008`
+   for Synapse, `:3000` for Rails) don't go through nginx's port 80 and aren't affected.
+2. **Sites sent to nginx on port 80:** in each of their server blocks, change `listen 80;` to
+   `listen 127.0.0.1:80;` (and `listen [::]:80;` to `listen [::1]:80;`). cloudflared still reaches them on this
+   machine, but requests from outside no longer do. nginx keeps the game's `listen 80;` block for outside requests.
+3. **Drop everything else:** add this line to `tef.conf`, so requests for any other name get no answer at all:
+   ```nginx
+   server { listen 80 default_server; listen [::]:80 default_server; return 444; }
+   ```
+   If `nginx -t` then reports `a duplicate default server`, another block already claims that role: remove
+   `default_server` there, or leave this line out if that block only returns errors.
+4. Reload and check. Asking for one of your sites by the LAN address (like a stranger would by your IP) must get
+   `Empty reply from server`, while the site still works through its normal name:
+   ```sh
+   sudo nginx -t && sudo systemctl reload nginx
+   curl -i -H "Host: your-site.example.org" "http://$(hostname -I | cut -d' ' -f1)/"
+   ```
+
+What stays exposed on port 80 after that: nginx itself (keep it updated with `sudo dnf upgrade`) and the game's
+login paths, which have their own limits ([SECURITY.md](SECURITY.md)). Expect requests from bots in the nginx log:
+every open port 80 gets scanned. That is noise, not a breach.
 
 ### Closing ports you opened earlier
 For example, the 8857 tried above. In the firewall:
@@ -228,7 +296,8 @@ powershell -ExecutionPolicy Bypass -File tools\check-server.ps1 -Server <address
 ```
 1. **On the server itself:** `curl -i http://127.0.0.1/TheEndlessForest/` must answer `404` with
    `Server: tef-server`. If it doesn't, the container isn't running or the mapping is wrong. It must be
-   `-p 80:8080`: the server listens on 8080 *inside* the container.
+   `-p 80:8080`: the server listens on 8080 *inside* the container. Behind nginx, use steps 3 and 6 of
+   "Behind nginx" instead.
 2. **From a PC on the same network, using the server's LAN address** (for example `192.168.1.20`, shown by
    `ip -4 addr`): run the checker with `-Server <LAN address>`. If this fails, it's the firewall.
    `sudo firewall-cmd --list-all` must show `80/tcp` and `25857/udp` (or a port range covering them) in the

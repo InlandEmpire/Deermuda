@@ -1,12 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 (early)
+- Docs: the "Behind nginx" setup in DOCKER.md is now a complete step-by-step guide. It covers:
+  - using a host name, such as a DDNS name for a dynamic IP;
+  - test commands that also work once other sites are local-only;
+  - a section on opening port 80 when your sites so far are only reached through cloudflared (local-only listens
+    for those sites, and a catch-all that drops unknown names).
+- The Quadlet unit has the "behind nginx" lines ready to uncomment.
+
+## 0.3.1 (early)
 - Running behind a reverse proxy (nginx on port 80): `[http] trusted_proxies` / `TEF_TRUSTED_PROXIES`; real client
   addresses from `X-Forwarded-For` for the per-address limits. Responses carry `X-Tef-Server: <version>`.
 - `tools/check-server.ps1`: checks the login and game ports from a player's PC (also through nginx).
 - The log names the first game query from each address, and the variable in rejected client writes.
 - Docs: patched clients need login on port 80. With `host:port` the game's login fails ('Something went
   wrong'), because its web cache can't store `host:port` names. Fedora / Podman, nginx and port-closing steps.
+- Docs and tests use placeholder addresses and names only (documentation IP ranges, made-up symbols).
 
 ## 0.3.0 (early)
 Ready to run on the internet (see [docs/SECURITY.md](docs/SECURITY.md) and [docs/DOCKER.md](docs/DOCKER.md)).
