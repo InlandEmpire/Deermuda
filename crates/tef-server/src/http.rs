@@ -33,7 +33,77 @@ pub struct Site {
     /// Successful web logins, so the game server only publishes symbols that a login produced.
     pub tokens: Arc<LoginTokens>,
     /// Reverse proxies whose X-Forwarded-For / X-Real-IP is believed (the real client's address).
-    pub trusted_proxies: Vec<IpAddr>,
+    pub trusted_proxies: Vec<Proxy>,
+}
+
+/// A trusted proxy: one address (`127.0.0.1`) or a network (`172.18.0.0/16`, e.g. a Docker network whose
+/// containers get a new address on each restart).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Proxy {
+    net: IpAddr,
+    prefix: u8,
+}
+
+impl Proxy {
+    /// `a.b.c.d`, `a.b.c.d/n` or the IPv6 forms, without the local-network rule.
+    fn parse_plain(s: &str) -> Option<Proxy> {
+        let (addr, prefix) = match s.split_once('/') {
+            Some((a, p)) => (a, Some(p.parse::<u8>().ok()?)),
+            None => (s, None),
+        };
+        let net = canon(addr.parse::<IpAddr>().ok()?);
+        let max = if net.is_ipv4() { 32 } else { 128 };
+        let prefix = prefix.unwrap_or(max);
+        // /0 would trust the whole internet to name its own address
+        (prefix > 0 && prefix <= max).then_some(Proxy { net, prefix })
+    }
+
+    fn is_single(&self) -> bool {
+        self.prefix == if self.net.is_ipv4() { 32 } else { 128 }
+    }
+}
+
+impl std::str::FromStr for Proxy {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Proxy, String> {
+        let s = s.trim();
+        let proxy = Proxy::parse_plain(s).ok_or_else(|| format!("{s:?} is not an IP address or network (like 127.0.0.1 or 172.18.0.0/16)"))?;
+        // A network (not a single address) must be a local one: a container network, the loopback range or a
+        // private LAN. Then nobody on the internet can be inside it and claim to be someone else.
+        let local = |r: &&str| Proxy::parse_plain(r).is_some_and(|r| r.prefix <= proxy.prefix && r.contains(proxy.net));
+        if !proxy.is_single() && !LOCAL_RANGES.iter().any(local) {
+            return Err(format!(
+                "{s:?}: only a single address, or a private network (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, \
+                 127.0.0.0/8, fc00::/7) may be trusted as a proxy network"
+            ));
+        }
+        Ok(proxy)
+    }
+}
+
+/// Networks that can't be reached from the internet: loopback, private (RFC 1918), unique-local IPv6.
+const LOCAL_RANGES: [&str; 6] = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7"];
+
+impl Proxy {
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.net, canon(ip)) {
+            (IpAddr::V4(n), IpAddr::V4(a)) => {
+                let mask = u32::MAX << (32 - self.prefix as u32);
+                u32::from(n) & mask == u32::from(a) & mask
+            }
+            (IpAddr::V6(n), IpAddr::V6(a)) => {
+                let mask = u128::MAX << (128 - self.prefix as u32);
+                u128::from(n) & mask == u128::from(a) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Display for Proxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_single() { write!(f, "{}", self.net) } else { write!(f, "{}/{}", self.net, self.prefix) }
+    }
 }
 
 impl Site {
@@ -42,7 +112,7 @@ impl Site {
     }
 
     fn is_proxy(&self, ip: IpAddr) -> bool {
-        self.trusted_proxies.iter().any(|p| same_ip(*p, ip))
+        self.trusted_proxies.iter().any(|p| p.contains(ip))
     }
 
     /// The address a request really comes from: the peer, or, from a trusted proxy, the client it names.
@@ -56,13 +126,12 @@ impl Site {
     }
 }
 
-/// Equal addresses, also across IPv4 and IPv4-mapped IPv6 (::ffff:a.b.c.d).
-fn same_ip(a: IpAddr, b: IpAddr) -> bool {
-    let canon = |x: IpAddr| match x {
+/// IPv4-mapped IPv6 (::ffff:a.b.c.d) as plain IPv4, so both spellings compare equal.
+fn canon(x: IpAddr) -> IpAddr {
+    match x {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
         v4 => v4,
-    };
-    canon(a) == canon(b)
+    }
 }
 
 pub async fn serve(listener: TcpListener, site: Arc<Site>) {
@@ -457,6 +526,36 @@ mod tests {
         assert_eq!(site.client_ip(ip("127.0.0.1"), &req(Some("garbage"), None)), ip("127.0.0.1"));
         // from anyone else: headers ignored
         assert_eq!(site.client_ip(ip("203.0.113.9"), &req(Some("1.2.3.4"), Some("1.2.3.4"))), ip("203.0.113.9"));
+
+        // a whole Docker network (the nginx container's address changes on restart)
+        site.trusted_proxies = vec!["172.18.0.0/16".parse().unwrap()];
+        assert_eq!(site.client_ip(ip("172.18.0.5"), &req(Some("203.0.113.7"), None)), ip("203.0.113.7"));
+        assert_eq!(site.client_ip(ip("::ffff:172.18.255.254"), &req(Some("203.0.113.7"), None)), ip("203.0.113.7"));
+        assert_eq!(site.client_ip(ip("172.19.0.5"), &req(Some("203.0.113.7"), None)), ip("172.19.0.5"));
+        assert_eq!(site.client_ip(ip("203.0.113.9"), &req(Some("1.2.3.4"), None)), ip("203.0.113.9"));
+    }
+
+    #[test]
+    fn trusted_proxy_syntax() {
+        let p = |s: &str| s.parse::<Proxy>();
+        assert_eq!(p(" 127.0.0.1 ").unwrap().to_string(), "127.0.0.1");
+        assert_eq!(p("172.18.0.0/16").unwrap().to_string(), "172.18.0.0/16");
+        assert_eq!(p("::ffff:10.0.0.1").unwrap().to_string(), "10.0.0.1");
+        assert!(p("fd00::/8").unwrap().contains("fd12::1".parse().unwrap()));
+        assert!(!p("fd00::/8").unwrap().contains("10.0.0.1".parse().unwrap()));
+        assert!(p("10.0.0.0/8").unwrap().contains("10.255.1.2".parse().unwrap()));
+        assert!(!p("10.0.0.0/8").unwrap().contains("11.0.0.1".parse().unwrap()));
+        // the whole internet, bad prefixes and junk are refused
+        for bad in ["0.0.0.0/0", "::/0", "10.0.0.0/33", "fd00::/129", "10.0.0.0/", "10.0.0.0/x", "nginx", ""] {
+            assert!(p(bad).is_err(), "{bad:?}");
+        }
+        // networks only if they are local: public ones, and ranges wider than the private block, are refused
+        for bad in ["203.0.113.0/24", "8.0.0.0/8", "172.0.0.0/8", "172.16.0.0/11", "10.0.0.0/7", "2001:db8::/32", "::/1"] {
+            assert!(p(bad).is_err(), "{bad:?}");
+        }
+        for ok in ["172.17.0.0/16", "172.31.255.0/24", "10.88.0.0/16", "192.168.1.0/24", "127.0.0.0/8", "fd00::/8", "203.0.113.5"] {
+            assert!(p(ok).is_ok(), "{ok:?}");
+        }
     }
 
     #[test]

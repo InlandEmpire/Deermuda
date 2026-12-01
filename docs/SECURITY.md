@@ -53,7 +53,9 @@ console (stdin; `docker attach`).
   - at most 100 requests per connection.
 - **Behind a reverse proxy:** `X-Forwarded-For` / `X-Real-IP` are only believed from addresses in
   `[http] trusted_proxies` (or `TEF_TRUSTED_PROXIES`). The rightmost entry is used, the one the proxy added, so
-  a client can't pick its own address. Everyone else's headers are ignored.
+  a client can't pick its own address. A whole network may be trusted (for nginx in a Docker container, whose address
+  changes), but only a private one (10.x, 172.16–31.x, 192.168.x, 127.x, fc00::/7). The server refuses to start
+  with a public network or `0.0.0.0/0`. Everyone else's headers are ignored.
 - **Methods and paths:** only GET and HEAD. Static files come only from the serve folder: `..`, encoded escapes and
   symlinks pointing outside it are refused.
 - **Brute force.** After 30 failed logins in 15 minutes, from one address or for one account name, the server

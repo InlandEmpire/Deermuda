@@ -74,7 +74,7 @@ podman unshare chown -R 10001:10001 ~/The-Emulated-Forest/docker-data
 **3. Build the image** (it downloads the Rust image and the crates, and takes a few minutes):
 ```sh
 cd ~/The-Emulated-Forest
-podman build -t tef-server:0.3.2 .
+podman build -t tef-server:0.3.3 .
 ```
 
 **4. First run, in the foreground with the console.** Type `help`; Ctrl+C stops it:
@@ -84,7 +84,7 @@ podman run --rm -it --name tef-server --init \
   -v ~/The-Emulated-Forest/docker-data:/data:Z \
   --read-only --tmpfs /tmp:size=16m --cap-drop=all --security-opt no-new-privileges \
   --memory=512m --cpus=1 --pids-limit=64 --ulimit nofile=4096:4096 \
-  localhost/tef-server:0.3.2
+  localhost/tef-server:0.3.3
 ```
 Expect `network variables loaded from the game's networkValues.cgr` and `console ready`. If it stops with
 `cannot read networkValues.cgr`, check step 2 (the path and the `chown`).
@@ -116,7 +116,7 @@ Stop with `systemctl --user stop tef-server`.
 - The interactive console (`who`, `kick`, `power ...`) needs a terminal, which a systemd service doesn't have. For
   a session with the console, stop the service and run step 4 with `-dit` instead of `--rm -it`. Then use
   `podman attach tef-server`, and detach with Ctrl+P, Ctrl+Q.
-- Updating: `git pull`, `podman build -t tef-server:0.3.2 .`, `systemctl --user restart tef-server`. If the
+- Updating: `git pull`, `podman build -t tef-server:0.3.3 .`, `systemctl --user restart tef-server`. If the
   version number changed, also update `Image=` in the unit and the tag.
 
 ### Behind nginx (port 80 already used by a web server on the same machine)
@@ -163,12 +163,12 @@ podman run -dit --name tef-server --init \
   -v "$PWD/docker-data:/data:Z" \
   --read-only --tmpfs /tmp:size=16m --cap-drop=all --security-opt no-new-privileges \
   --memory=512m --cpus=1 --pids-limit=64 --ulimit nofile=4096:4096 \
-  localhost/tef-server:0.3.2
+  localhost/tef-server:0.3.3
 podman logs tef-server
 curl -i http://127.0.0.1:8857/TheEndlessForest/
 ```
 The log should show `network variables loaded ...` and `console ready`. curl should get `404` with
-`X-Tef-Server: 0.3.2`. `-dit` keeps it running in the background with its console: `podman attach tef-server`,
+`X-Tef-Server: 0.3.3`. `-dit` keeps it running in the background with its console: `podman attach tef-server`,
 then detach with Ctrl+P, Ctrl+Q. To run it as a service instead (step 6 above), use the two commented
 "behind nginx" lines in the copied unit in place of `PublishPort=80:8080/tcp`.
 
@@ -210,7 +210,7 @@ request from outside:
 ```sh
 curl -i -H "Host: YOUR_ADDRESS" "http://$(hostname -I | cut -d' ' -f1)/TheEndlessForest/"
 ```
-Expect the same `404` with `X-Tef-Server: 0.3.2`. A 404 without that header, or `Empty reply from server`, means
+Expect the same `404` with `X-Tef-Server: 0.3.3`. A 404 without that header, or `Empty reply from server`, means
 another block answered: `server_name` doesn't match what you put after `Host:`.
 
 **7. Firewall and router:**
@@ -226,13 +226,97 @@ outside your network (see the hairpin note under Troubleshooting):
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\check-server.ps1 -Server YOUR_ADDRESS
 ```
-It should report `tef-server 0.3.2 behind nginx` and that the game server answered.
+It should report `tef-server 0.3.3 behind nginx` and that the game server answered.
 
 **9. Check that the server sees real client addresses.** Watch `podman logs -f tef-server` while someone logs in.
 Each request should show `client=<player's IP> via=...`. If it shows `peer=<something>` without `client=`, the
 connection from nginx came from another address: put the address shown after `peer=` into `TEF_TRUSTED_PROXIES`
 (comma-separate several) and restart. Only programs on this machine can reach the local-only port, so trusting
 that address is safe. Without this, every player counts as one address for the login lockout.
+
+#### If nginx itself runs in a container (Docker)
+Two things differ:
+- nginx reads its files from the folder mounted into its container (for example `~/nginx`), not `/etc/nginx`.
+  `sudo nginx -t` on the machine checks a different config.
+- `127.0.0.1` inside nginx's container is nginx itself. nginx reaches tef-server at this machine's address **on
+  nginx's Docker network** (its gateway). Only this machine and its containers can reach that address, not the
+  internet.
+
+Steps 3–7 above change like this; steps 1, 2, 8 and 9 stay the same. `NGINX`, `NET`, `SUBNET`, `GATEWAY` and
+`LAN_IP` below are placeholders for your values.
+
+**a. Look at the nginx container:**
+```sh
+sudo docker ps --format '{{.Names}}  {{.Ports}}  {{.Networks}}'
+sudo docker inspect NGINX --format '{{.HostConfig.NetworkMode}}'
+sudo docker network inspect NET --format '{{range .IPAM.Config}}{{.Subnet}} gateway {{.Gateway}}{{end}}'
+```
+From the first line, note nginx's name (`NGINX`), its network (`NET`) and its ports. The last line prints the
+network's `SUBNET` (e.g. `172.18.0.0/16`) and `GATEWAY` (e.g. `172.18.0.1`; if it's empty, it's the subnet's
+first address).
+- NetworkMode `host`: nginx shares this machine's network. Use steps 3–6 as written (`127.0.0.1`), but with (c)
+  and (d) below for the file and the reload.
+- Otherwise, use (b)–(e).
+
+**b. Run tef-server on the gateway address** (instead of step 3):
+```sh
+cd ~/The-Emulated-Forest
+podman stop tef-server; podman rm tef-server
+podman run -dit --name tef-server --init \
+  -p GATEWAY:8857:8080/tcp -p 25857:25857/udp \
+  -e TEF_TRUSTED_PROXIES=SUBNET \
+  -v "$PWD/docker-data:/data:Z" \
+  --read-only --tmpfs /tmp:size=16m --cap-drop=all --security-opt no-new-privileges \
+  --memory=512m --cpus=1 --pids-limit=64 --ulimit nofile=4096:4096 \
+  localhost/tef-server:0.3.3
+curl -i http://GATEWAY:8857/TheEndlessForest/
+```
+- **Why a whole subnet is trusted:** nginx's container gets a new address when it restarts, so tef-server trusts
+  its whole network. Only private networks are accepted there (10.x, 172.16–31.x, 192.168.x, 127.x); tef-server
+  refuses to start with anything else. Containers on that network could claim a different player address for the
+  login limits, so keep only your own containers on it.
+- **As a service:** in the copied unit, use `PublishPort=GATEWAY:8857:8080/tcp` and
+  `Environment=TEF_TRUSTED_PROXIES=SUBNET`.
+- **If nginx's network is recreated** (`docker compose down` and `up`), restart tef-server afterwards.
+
+**c. The nginx block** (instead of step 4): it is the same block, with `proxy_pass http://GATEWAY:8857;`. It goes
+where your container's nginx reads site configs. `grep -rl server_name ~/nginx` lists the files with your sites:
+- **Separate files in a folder:** put `tef.conf` in that folder.
+- **All sites in one `nginx.conf`:** paste the block inside its `http { ... }` section, after the `}` that ends
+  another site. Never inside another `server { ... }`: that is what `"server" directive is not allowed here` means.
+
+**d. Check and reload** (instead of step 5). The SELinux setting isn't needed:
+```sh
+sudo docker exec NGINX nginx -t
+sudo docker exec NGINX nginx -s reload
+```
+If a change doesn't show up, `sudo docker restart NGINX`. A single mounted file edited in place isn't always seen
+until then.
+
+**e. Port 80** (instead of step 7). Docker opens published ports itself, past firewalld, so the router decides
+what the internet reaches. Look at nginx's ports from (a):
+- **`0.0.0.0:80->80/tcp`, and your router already forwards TCP 80 to this machine:** your sites are already
+  public on port 80, so the game block adds nothing new there. Run step 6, open `25857/udp` in firewalld and on the
+  router, and continue with step 8.
+- **Anything else** (no port 80, `127.0.0.1:80->80/tcp`, or the router doesn't forward TCP 80 yet): forwarding port
+  80 now would make your sites reachable directly at your IP, past Cloudflare. Instead, give the game its own
+  container port, so the public port 80 reaches only the game block:
+  1. In `tef.conf`, change both `listen` lines to `listen 8081;`, and add after the block:
+     `server { listen 8081 default_server; return 444; }`.
+  2. Publish **LAN_IP:80 → 8081**, where LAN_IP is this machine's LAN address (`hostname -I`; give the machine a
+     fixed address in the router, which port forwarding needs anyway). In nginx's compose file, add under
+     `ports:` the line `- "LAN_IP:80:8081"` (with `docker run`: `-p LAN_IP:80:8081`). Then recreate it:
+     `sudo docker compose up -d` in that folder.
+
+     Leave any existing `127.0.0.1:80:80` entry alone: cloudflared may use it. If nginx has `0.0.0.0:80:80` (or
+     `80:80`), first check how cloudflared reaches nginx (its `service:` line). If it's a container name such as
+     `http://nginx:80`, remove the `80:80` entry. If it's `http://localhost:80`, change the entry to
+     `127.0.0.1:80:80`.
+  3. Check: `curl -i -H "Host: YOUR_ADDRESS" http://LAN_IP/TheEndlessForest/` gets the 404 with `X-Tef-Server`.
+     `curl -i -H "Host: your-site.example.org" http://LAN_IP/` gets `Empty reply from server`. Your sites still
+     work through Cloudflare.
+  4. Router: forward TCP 80 and UDP 25857 to LAN_IP. firewalld: `sudo firewall-cmd --permanent
+     --add-port=25857/udp && sudo firewall-cmd --reload` (port 80 is opened by Docker).
 
 #### Opening port 80 when your sites use cloudflared
 If your sites are only reached through a Cloudflare tunnel, opening port 80 makes nginx reachable directly at your

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.3 (early)
+- Trusted proxies (`[http] trusted_proxies`, `TEF_TRUSTED_PROXIES`) may be a network, such as nginx's Docker network
+  (`172.18.0.0/16`), whose container gets a new address on each restart. Only private networks are accepted:
+  public ones, wider ranges and `0.0.0.0/0` stop the server at startup.
+- Docs: nginx running in a Docker container. Covers finding its network, running tef-server on the network's
+  gateway address, where the config goes, reloading inside the container, and giving the game its own container
+  port, so opening port 80 never exposes the other sites past Cloudflare.
+
 ## 0.3.2 (early)
 - Docs: the "Behind nginx" setup in DOCKER.md is now a complete step-by-step guide. It covers:
   - using a host name, such as a DDNS name for a dynamic IP;

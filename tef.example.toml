@@ -24,6 +24,7 @@ bind = "127.0.0.1:80"
 root = "serve"
 
 # Reverse proxies (e.g. nginx) whose X-Forwarded-For names the real client; only these are believed.
+# Single addresses ("127.0.0.1"), or private networks ("172.18.0.0/16"); public networks are refused.
 trusted_proxies = []
 
 [q3d]

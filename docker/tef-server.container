@@ -1,7 +1,7 @@
 # Podman Quadlet unit: runs tef-server as a systemd user service (rootless). See docs/DOCKER.md, "Fedora with Podman".
 # Install:  cp docker/tef-server.container ~/.config/containers/systemd/
 #           systemctl --user daemon-reload && systemctl --user start tef-server
-# Expects the image built as localhost/tef-server:0.3.2 and the data folder at ~/The-Emulated-Forest/docker-data.
+# Expects the image built as localhost/tef-server:0.3.3 and the data folder at ~/The-Emulated-Forest/docker-data.
 
 [Unit]
 Description=tef-server (The Endless Forest 3 server emulator)
@@ -9,7 +9,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Container]
-Image=localhost/tef-server:0.3.2
+Image=localhost/tef-server:0.3.3
 ContainerName=tef-server
 # host port 80 -> 8080 in the container: login (in tef-modder enter just the host, no port); 25857/udp: the game
 # (80 is required: the game's login fails with host:port; rootless needs net.ipv4.ip_unprivileged_port_start=80)

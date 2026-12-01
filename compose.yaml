@@ -2,7 +2,7 @@
 services:
   tef:
     build: .
-    image: tef-server:0.3.2
+    image: tef-server:0.3.3
     container_name: tef-server
     restart: unless-stopped
     init: true

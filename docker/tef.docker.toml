@@ -27,6 +27,7 @@ root = "/data/serve"
 server_ip = ""
 # Behind a reverse proxy (nginx): the proxy's address as tef-server sees it, so X-Forwarded-For is believed from it
 # (and only from it). Usually set with the TEF_TRUSTED_PROXIES environment variable instead (docs/DOCKER.md).
+# Single addresses, or private networks such as a Docker network ("172.18.0.0/16"); public networks are refused.
 trusted_proxies = []
 
 [q3d]
