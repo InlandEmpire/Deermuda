@@ -107,5 +107,6 @@ checked.
 - A local run with the Docker configuration (other ports): refuses to start without the table; registration, login
   and lockout work over real HTTP; a client that never finishes its request is dropped after 20 s; no passwords in
   the log.
-- **Not done:** building and running the actual Docker image (no Docker on the development machine), and a test
-  over the internet with a real client.
+- The container image (0.3.3) was built and run with rootless Podman on Fedora, with the hardening options of
+  [DOCKER.md](DOCKER.md), and real game clients played together over the internet.
+- **Not done:** Docker Engine with Compose, and a deliberate attack test against the internet-facing server.

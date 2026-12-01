@@ -9,16 +9,18 @@ You need your own installed copy of the game.
 > code, the tests and the documentation, was written by Claude (Anthropic's AI assistant) working in Claude Code,
 > directed and tested by a human. Treat it as you would any early-stage code: read it before you rely on it.
 
-**Status: 0.4.0, early.** With the real client against this server, it has been verified that:
+**Status: 0.4.1, early.** With the real client against this server, it has been verified that:
 - the client starts (its startup files are served locally) and connects (DirectPlay 8),
 - you can play as a guest, or log in (local accounts, created on first login by default),
 - two clients on the same PC see each other and move in real time,
+- players on different networks play together over the internet, with the server in a container (rootless Podman
+  on Fedora, [docs/DOCKER.md](docs/DOCKER.md)),
 - spells are saved to the account,
 - author powers from the server console reach every client (rain, snow, clear weather, night and sounds tried so
   far), and the persistent ones are replayed to players who join later.
 
-The other author powers, emotes and actions, world events, LAN play and the Docker image are implemented to varying
-degrees but **not yet verified** in game. See [docs/PROGRESS.md](docs/PROGRESS.md).
+The other author powers, emotes and actions, world events and LAN play are implemented to varying degrees but
+**not yet verified** in game. See [docs/PROGRESS.md](docs/PROGRESS.md).
 
 ## How it works
 The client fetches a few startup files and its login over plain HTTP, then talks to a game server over

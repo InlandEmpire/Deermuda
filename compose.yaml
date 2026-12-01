@@ -2,7 +2,7 @@
 services:
   deermuda:
     build: .
-    image: deermuda:0.4.0
+    image: deermuda:0.4.1
     container_name: deermuda
     restart: unless-stopped
     init: true

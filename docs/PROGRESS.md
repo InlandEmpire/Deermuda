@@ -85,16 +85,21 @@ Guessed / unknown: see docs/PROTOCOL.md section 5 (login PHP formats, game-level
 - Clients (single PC too) are patched with Deermuda-Client-Patcher; the hosts-file redirect, the cache-copy setup
   script, the capture stub and the server's check for the game's startup files are gone.
 
+## Over the internet (0.3.3, 2026-11-30)
+- The container image built and ran with rootless Podman on Fedora (hardening options as in docs/DOCKER.md), on
+  port 80 directly (no nginx). Game clients from outside the network connected over the internet and played
+  together: **multiplayer over the internet works.**
+- Testing from inside the server's own network fails on many home routers (no NAT hairpinning): test from outside,
+  e.g. through a VPN or a phone's mobile data.
+
 ## Next
 1. Try `power` commands in game (which values look right per power); emotes/actions/spells between two clients.
 2. Admin players as authors (e.g. Twin Gods around an admin's deer: `power twingods <slot> as <slot>`).
 3. Ename soul events: decide/implement server behaviour (Message from Server 2/3, souls counters).
-4. Build and run the Docker image.
-5. (done) First real-client run (start Deermuda `--dump`, start the game, Connect, then Log in).
-   Watch the dump: GUID registrations, group names (type 10), type 9 from the client = avatar moving; on login the
-   `logingetdata.php` request, then "player logged in; symbol published".
-2. Second client / bot: a bot needs the item GUIDs of one player slot - now known from `networkValues.cgr`.
-3. Tickets/festivals, other server-owned variables (Message from Server, Graves/Stones Configuration, Author Data).
+4. Try the other container setups: Docker Engine with Compose, the Quadlet service unit, behind nginx.
+5. A bot client for tests: it needs the item GUIDs of one player slot, now known from `networkValues.cgr`.
+6. Tickets/festivals, other server-owned variables (Message from Server, Graves/Stones Configuration, Author Data).
+7. (done) First real-client run; Docker/Podman image built and run; multiplayer over the internet.
 
 ## History
 - Session 1: recon (HTTP bootstrap, UDP flow), deermuda-capture stub, pktmon capture. Stub run with 404s: client stalled

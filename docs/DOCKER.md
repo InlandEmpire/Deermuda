@@ -1,12 +1,16 @@
 # Running Deermuda in a container (Docker or Podman, internet-facing)
 
-Status: written for a Linux host with Docker Engine + Compose, or Podman (Fedora: see below). **Not built or run in Docker yet** (no
-Docker on the development machine). The same configuration was smoke-tested outside Docker, on Windows with other
-ports. These all behaved as described below:
-- refusing to start without the game's variable table,
-- registration, login and the login lockout,
-- dropping a client that never finishes its request,
-- no passwords in the log.
+Status: written for a Linux host with Docker Engine + Compose, or Podman (Fedora: see below).
+- **Verified (0.3.3, December 2026):** on Fedora with rootless Podman, the image built from the `Dockerfile` and
+  ran with the hardening options of step 4, directly on port 80 (no nginx). Game clients from outside the network
+  connected over the internet and played together.
+- **Smoke-tested outside a container** (Windows, other ports, the same configuration):
+  - refusing to start without the game's variable table;
+  - registration, login and the login lockout;
+  - dropping a client that never finishes its request;
+  - no passwords in the log.
+- **Not yet tried:** Docker Engine with Compose, the Quadlet service unit, and the "Behind nginx" setups. The 0.4.1
+  rename changed only names in these files.
 
 Please report the output of the first build if it fails. Read [SECURITY.md](SECURITY.md) before opening ports.
 
@@ -78,7 +82,7 @@ podman unshare chown -R 10001:10001 ~/Deermuda/docker-data
 **3. Build the image** (it downloads the Rust image and the crates, and takes a few minutes):
 ```sh
 cd ~/Deermuda
-podman build -t deermuda:0.4.0 .
+podman build -t deermuda:0.4.1 .
 ```
 
 **4. First run, in the foreground with the console.** Type `help`; Ctrl+C stops it:
@@ -88,7 +92,7 @@ podman run --rm -it --name deermuda --init \
   -v ~/Deermuda/docker-data:/data:Z \
   --read-only --tmpfs /tmp:size=16m --cap-drop=all --security-opt no-new-privileges \
   --memory=512m --cpus=1 --pids-limit=64 --ulimit nofile=4096:4096 \
-  localhost/deermuda:0.4.0
+  localhost/deermuda:0.4.1
 ```
 Expect `network variables loaded from the game's networkValues.cgr` and `console ready`. If it stops with
 `cannot read networkValues.cgr`, check step 2 (the path and the `chown`).
@@ -120,7 +124,7 @@ Stop with `systemctl --user stop deermuda`.
 - The interactive console (`who`, `kick`, `power ...`) needs a terminal, which a systemd service doesn't have. For
   a session with the console, stop the service and run step 4 with `-dit` instead of `--rm -it`. Then use
   `podman attach deermuda`, and detach with Ctrl+P, Ctrl+Q.
-- Updating: `git pull`, `podman build -t deermuda:0.4.0 .`, `systemctl --user restart deermuda`. If the
+- Updating: `git pull`, `podman build -t deermuda:0.4.1 .`, `systemctl --user restart deermuda`. If the
   version number changed, also update `Image=` in the unit and the tag.
 
 ### Behind nginx (port 80 already used by a web server on the same machine)
@@ -167,12 +171,12 @@ podman run -dit --name deermuda --init \
   -v "$PWD/docker-data:/data:Z" \
   --read-only --tmpfs /tmp:size=16m --cap-drop=all --security-opt no-new-privileges \
   --memory=512m --cpus=1 --pids-limit=64 --ulimit nofile=4096:4096 \
-  localhost/deermuda:0.4.0
+  localhost/deermuda:0.4.1
 podman logs deermuda
 curl -i http://127.0.0.1:8857/TheEndlessForest/
 ```
 The log should show `network variables loaded ...` and `console ready`. curl should get `404` with
-`X-Deermuda: 0.4.0`. `-dit` keeps it running in the background with its console: `podman attach deermuda`,
+`X-Deermuda: 0.4.1`. `-dit` keeps it running in the background with its console: `podman attach deermuda`,
 then detach with Ctrl+P, Ctrl+Q. To run it as a service instead (step 6 above), use the two commented
 "behind nginx" lines in the copied unit in place of `PublishPort=80:8080/tcp`.
 
@@ -214,7 +218,7 @@ request from outside:
 ```sh
 curl -i -H "Host: YOUR_ADDRESS" "http://$(hostname -I | cut -d' ' -f1)/TheEndlessForest/"
 ```
-Expect the same `404` with `X-Deermuda: 0.4.0`. A 404 without that header, or `Empty reply from server`, means
+Expect the same `404` with `X-Deermuda: 0.4.1`. A 404 without that header, or `Empty reply from server`, means
 another block answered: `server_name` doesn't match what you put after `Host:`.
 
 **7. Firewall and router:**
@@ -230,7 +234,7 @@ outside your network (see the hairpin note under Troubleshooting):
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\check-server.ps1 -Server YOUR_ADDRESS
 ```
-It should report `deermuda 0.4.0 behind nginx` and that the game server answered.
+It should report `deermuda 0.4.1 behind nginx` and that the game server answered.
 
 **9. Check that the server sees real client addresses.** Watch `podman logs -f deermuda` while someone logs in.
 Each request should show `client=<player's IP> via=...`. If it shows `peer=<something>` without `client=`, the
@@ -272,7 +276,7 @@ podman run -dit --name deermuda --init \
   -v "$PWD/docker-data:/data:Z" \
   --read-only --tmpfs /tmp:size=16m --cap-drop=all --security-opt no-new-privileges \
   --memory=512m --cpus=1 --pids-limit=64 --ulimit nofile=4096:4096 \
-  localhost/deermuda:0.4.0
+  localhost/deermuda:0.4.1
 curl -i http://GATEWAY:8857/TheEndlessForest/
 ```
 - **Why a whole subnet is trusted:** nginx's container gets a new address when it restarts, so Deermuda trusts

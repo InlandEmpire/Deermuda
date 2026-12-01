@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1 (early)
+- Docs: multiplayer over the internet is verified. Game clients on different networks played together, with the
+  server image (0.3.3) built and run in rootless Podman on Fedora, directly on port 80. The README, DOCKER.md,
+  SECURITY.md and PROGRESS.md no longer call the container untested. Still untried: Docker Engine with Compose,
+  the Quadlet service unit, and the "Behind nginx" setups.
+
 ## 0.4.0 (early)
 - The project is now **Deermuda**: an original server compatible with The Endless Forest 3, containing none of its
   code or assets. Crates `deermuda`, `deermuda-proto`, `deermuda-cgr`; binary `deermuda`;
