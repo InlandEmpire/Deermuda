@@ -1,9 +1,8 @@
 # deermuda configuration inside the container (copied to /etc/deermuda/deermuda.toml). Paths refer to the container.
-# Override the address in server_ip.txt with the DEERMUDA_SERVER_IP environment variable (compose.yaml).
 
 [server]
 session_name = "Deermuda"
-host_player_name = "deermuda"
+host_player_name = "Deermuda"
 dump = false
 dump_messages = false
 # empty = log to stdout only (Docker keeps and rotates it: `docker logs deermuda`)
@@ -21,11 +20,7 @@ max_per_ip = 8
 [http]
 enabled = true
 bind = "0.0.0.0:8080"
-# Optional: startup files for patched clients with "local copies" off (the Client Patcher's `export-serve`
-# command). Clients with local copies (the default) only use the login endpoints.
-# Those files are the game's, not Deermuda's: don't serve them publicly unless you may share them.
-root = "/data/serve"
-server_ip = ""
+# Only the login endpoints are served (patched clients keep their startup files locally).
 # Behind a reverse proxy (nginx): the proxy's address as deermuda sees it, so X-Forwarded-For is believed from it
 # (and only from it). Usually set with the DEERMUDA_TRUSTED_PROXIES environment variable instead (docs/DOCKER.md).
 # Single addresses, or private networks such as a Docker network ("172.18.0.0/16"); public networks are refused.

@@ -6,7 +6,7 @@
 *.etl
 *.pcapng
 
-# optional static files for the HTTP side.
+# old local web root (third-party files): never commit
 /serve/
 /docker-data/
 

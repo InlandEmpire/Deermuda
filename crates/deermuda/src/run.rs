@@ -101,14 +101,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
     if cfg.http.enabled {
         let l = TcpListener::bind(&cfg.http.bind).await.map_err(|e| format!("cannot bind HTTP {}: {e}", cfg.http.bind))?;
         info!("HTTP (login) on {}", cfg.http.bind);
-        if cfg.http.root.is_dir() {
-            info!("HTTP: static files from {}", cfg.http.root.display());
-        }
-        let server_ip = Some(cfg.http.server_ip.trim().to_string()).filter(|s| !s.is_empty());
-        if let Some(ip) = &server_ip {
-            info!("server_ip.txt answers {ip}");
-        }
-        let mut site = crate::http::Site::new(cfg.http.root.clone(), accounts.clone(), cfg.accounts.auto_register, server_ip);
+        let mut site = crate::http::Site::new(accounts.clone(), cfg.accounts.auto_register);
         for p in &cfg.http.trusted_proxies {
             match p.parse::<crate::http::Proxy>() {
                 Ok(proxy) => site.trusted_proxies.push(proxy),

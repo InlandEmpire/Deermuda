@@ -34,8 +34,8 @@ GET, on a keep-alive connection. Order and role:
 | `register/ticket.txt` | festival/event ticket (5 CRLF lines), read at login |
 
 Without the two patch files the client never sends UDP. Deermuda-Client-Patcher points the client at a server of
-your choice and by default keeps local copies of these files on the player's PC, so the server only sees the login
-and the game traffic. Deermuda does not ship these files (see README, "Third-party content").
+your choice and keeps local copies of these files on the player's PC, so the server only sees the login and the game
+traffic. Deermuda does not ship these files (see README, "Third-party content").
 
 Login endpoints: `register/logingetdata.php?name=..&pass=..` and `register/saveplayerdata.php` (section 6).
 "Connect" without logging in plays as a guest. [cli]

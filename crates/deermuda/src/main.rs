@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use deermuda::config::Config;
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "deermuda [--config deermuda.toml] [--dump] [--allow-lan] [--udp-port N] [--http-bind ADDR] [--no-http] [--serve DIR]
+const USAGE: &str = "deermuda [--config deermuda.toml] [--dump] [--allow-lan] [--udp-port N] [--http-bind ADDR] [--no-http]
        deermuda account ...   (manage login accounts; `deermuda account` for help)
 
 Deermuda: a multiplayer server compatible with The Endless Forest 3.
@@ -65,7 +65,7 @@ fn main() {
             }
             "--config" => cfg_path = args.next().map(PathBuf::from),
             "--dump" | "--dump-messages" | "--allow-lan" | "--no-http" => overrides.push((a, None)),
-            "--udp-port" | "--http-bind" | "--serve" | "--log" => {
+            "--udp-port" | "--http-bind" | "--log" => {
                 let v = args.next();
                 if v.is_none() {
                     eprintln!("missing value for {a}\n{USAGE}");
@@ -104,14 +104,10 @@ fn main() {
                 }
             },
             "--http-bind" => cfg.http.bind = v.unwrap(),
-            "--serve" => cfg.http.root = PathBuf::from(v.unwrap()),
             _ => {}
         }
     }
     // Environment overrides (handy for containers)
-    if let Ok(ip) = std::env::var("DEERMUDA_SERVER_IP") {
-        cfg.http.server_ip = ip;
-    }
     // comma-separated reverse proxy addresses (e.g. nginx in front of a container)
     if let Ok(list) = std::env::var("DEERMUDA_TRUSTED_PROXIES") {
         cfg.http.trusted_proxies = list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();

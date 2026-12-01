@@ -8,7 +8,7 @@ covers what the server protects against, what it cannot, and how it was checked.
 | Port | Protocol | What answers | Who uses it |
 |---|---|---|---|
 | UDP 25857 | DirectPlay 8 (the game's own protocol) | the game session | every player, all game traffic |
-| TCP 80 (8080 in the container) | plain HTTP | login, spell saving, optional bootstrap files | each login (a few requests) |
+| TCP 80 (8080 in the container) | plain HTTP | login, spell saving | each login (a few requests) |
 
 There is no web page, no admin API and no remote console. Admin rights and author powers exist only in the server
 console (stdin; `docker attach`).
@@ -56,8 +56,8 @@ console (stdin; `docker attach`).
   a client can't pick its own address. A whole network may be trusted (for nginx in a Docker container, whose address
   changes), but only a private one (10.x, 172.16–31.x, 192.168.x, 127.x, fc00::/7). The server refuses to start
   with a public network or `0.0.0.0/0`. Everyone else's headers are ignored.
-- **Methods and paths:** only GET and HEAD. Static files come only from the serve folder: `..`, encoded escapes and
-  symlinks pointing outside it are refused.
+- **Methods and paths:** only GET and HEAD, and only the login and spell-saving endpoints. No files are served;
+  every other path is a 404.
 - **Brute force.** After 30 failed logins in 15 minutes, from one address or for one account name, the server
   answers "Wrong password." without checking. One real login makes 3 requests, so that is about 10 tries.
   Side effect: someone can lock an account name for 15 minutes by failing on purpose.

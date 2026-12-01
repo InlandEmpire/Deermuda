@@ -71,7 +71,7 @@ pub struct ServerCfg {
 #[serde(default, deny_unknown_fields)]
 pub struct UdpCfg {
     /// Must not be 127.0.0.1: DirectPlay rewrites a loopback target to the machine's LAN address, so the client's
-    /// packets arrive on the LAN interface even when server_ip.txt says 127.0.0.1.
+    /// packets arrive on the LAN interface even when the client was pointed at 127.0.0.1.
     pub bind: String,
     pub port: u16,
     /// false: only accept datagrams from this machine's own addresses. true: accept from the LAN too.
@@ -85,12 +85,6 @@ pub struct UdpCfg {
 pub struct HttpCfg {
     pub enabled: bool,
     pub bind: String,
-    /// Optional folder of static files served as-is (e.g. the Client Patcher's `export-serve` output, for patched
-    /// clients with local copies off). Missing = only the login endpoints.
-    pub root: PathBuf,
-    /// If set, patches/server_ip.txt answers this address instead of the file (LAN / Docker: the address
-    /// clients should connect to).
-    pub server_ip: String,
     /// Reverse proxies (e.g. nginx) whose `X-Forwarded-For` / `X-Real-IP` header names the real client. Only
     /// connections from these addresses are believed; everyone else's headers are ignored.
     pub trusted_proxies: Vec<String>,
@@ -122,7 +116,7 @@ impl Default for UdpCfg {
 }
 impl Default for HttpCfg {
     fn default() -> Self {
-        HttpCfg { enabled: true, bind: "127.0.0.1:80".into(), root: PathBuf::from("serve"), server_ip: String::new(), trusted_proxies: Vec::new() }
+        HttpCfg { enabled: true, bind: "127.0.0.1:80".into(), trusted_proxies: Vec::new() }
     }
 }
 impl Default for Q3dCfg {

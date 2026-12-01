@@ -19,7 +19,7 @@ COPY docker/deermuda.docker.toml /etc/deermuda/deermuda.toml
 USER 10001:10001
 WORKDIR /data
 VOLUME /data
-# 8080/tcp: login (register/*.php) and optional static files; 25857/udp: DirectPlay game traffic
+# 8080/tcp: login (register/*.php); 25857/udp: DirectPlay game traffic
 EXPOSE 8080/tcp 25857/udp
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["deermuda", "--config", "/etc/deermuda/deermuda.toml"]

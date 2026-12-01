@@ -20,8 +20,9 @@ Please report the output of the first build if it fails. Read [SECURITY.md](SECU
   what lets the server check which player may write which variable.
 - **Ports:** TCP for login, published as host port 80 (it is 8080 inside the container), and **UDP 25857** for the
   game. The game always uses 25857, and patched clients must reach login on **port 80**: give Deermuda-Client-Patcher just the host. With `host:port` the login fails, because the game's web cache can't store `host:port` names.
-- **Clients:** patched with Deermuda-Client-Patcher (a separate project), pointing at this host. Patched clients keep the bootstrap
-  files locally, so this server only answers the login endpoints for them.
+- **Clients:** patched with [Deermuda-Client-Patcher](https://github.com/InlandEmpire/Deermuda-Client-Patcher) (a
+  separate project), pointing at this host. Patched clients keep their startup files locally, so this server only
+  answers the login endpoints. It serves no game files, and none are needed on the server.
 
 ## Docker: one-time setup
 ```sh
@@ -32,14 +33,9 @@ sudo chown -R 10001:10001 docker-data      # the container runs as uid 10001
 docker compose up -d --build
 docker logs -f deermuda                   # expect "network variables loaded" and "console ready"
 ```
-Optional, only for clients patched with "local copies" off (Deermuda-Client-Patcher's "bootstrap from your server"
-mode):
-- put the startup files in `docker-data/serve/` (the Client Patcher's `export-serve` command, with `--server <host>`);
-- set `DEERMUDA_SERVER_IP` in `compose.yaml` to the public name or IP.
-
-> **Third-party content:** those bootstrap files are the game's files, not Deermuda's. Deermuda ships none of them,
-> and a server reachable from the internet would hand them to anyone who asks. Don't put the game's files or anyone
-> else's content on a public server unless you have the right to share them. Patched clients don't need them.
+> **Third-party content:** the only game file the server reads is `networkValues.cgr` from your own install, and it
+> never sends it to anyone. Don't put the game's files or anyone else's content on a public server: sharing them is
+> up to their owners.
 
 ## Fedora with Podman (rootless)
 Podman builds and runs the same `Dockerfile`. Four differences from Docker matter here:

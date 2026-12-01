@@ -2,12 +2,12 @@
 
 [server]
 session_name = "Deermuda"
-host_player_name = "deermuda"
+host_player_name = "Deermuda"
 # Log every datagram and Quest3D message, decoded (same as --dump).
 dump = false
 
 [udp]
-# DirectPlay sends to the machine's LAN address even when server_ip.txt says 127.0.0.1, so the game port has to
+# DirectPlay sends to the machine's LAN address even when a client is pointed at 127.0.0.1, so the game port has to
 # listen on all interfaces. With allow_lan = false only datagrams from this machine are accepted.
 bind = "0.0.0.0"
 port = 25857
@@ -18,11 +18,9 @@ max_per_ip = 8
 
 [http]
 enabled = true
-# Login for clients patched with Deermuda-Client-Patcher. Must be port 80 (the game can't log in on host:port).
+# Login for clients patched with Deermuda-Client-Patcher (the only thing served over HTTP). Must be port 80 (the
+# game can't log in on host:port).
 bind = "127.0.0.1:80"
-# Optional static files (only for patched clients with "local copies" off; the Client Patcher's export-serve
-# command fills it). Keep third-party files off public servers (README, "Third-party content").
-root = "serve"
 
 # Reverse proxies (e.g. nginx) whose X-Forwarded-For names the real client; only these are believed.
 # Single addresses ("127.0.0.1"), or private networks ("172.18.0.0/16"); public networks are refused.

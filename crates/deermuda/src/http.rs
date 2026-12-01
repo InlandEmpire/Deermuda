@@ -1,9 +1,7 @@
-//! Plain-HTTP side: the login endpoints a patched client calls, `server_ip.txt`, and static files from a local
-//! folder (optional; whatever the operator puts there). Supports GET/HEAD and keep-alive (the client reuses
-//! connections).
+//! Plain-HTTP side: the login and spell-saving endpoints a patched client calls. Nothing else is served (patched
+//! clients keep their startup files locally). Supports GET/HEAD and keep-alive (the client reuses connections).
 
 use std::net::IpAddr;
-use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,13 +21,10 @@ const WRITE_DEADLINE: Duration = Duration::from_secs(30);
 const MAX_REQUESTS: usize = 100;
 const MAX_HEAD: usize = 16 * 1024;
 
-/// What the HTTP side serves: static files under `root` plus the register/*.php account endpoints.
+/// What the HTTP side serves: the register/*.php account endpoints.
 pub struct Site {
-    pub root: PathBuf,
     pub accounts: Option<Arc<Mutex<Accounts>>>,
     pub auto_register: bool,
-    /// Answer for patches/server_ip.txt (instead of the file).
-    pub server_ip: Option<String>,
     pub throttle: Arc<Throttle>,
     /// Successful web logins, so the game server only publishes symbols that a login produced.
     pub tokens: Arc<LoginTokens>,
@@ -108,8 +103,8 @@ impl std::fmt::Display for Proxy {
 }
 
 impl Site {
-    pub fn new(root: PathBuf, accounts: Option<Arc<Mutex<Accounts>>>, auto_register: bool, server_ip: Option<String>) -> Site {
-        Site { root, accounts, auto_register, server_ip, throttle: Arc::default(), tokens: Arc::default(), trusted_proxies: Vec::new() }
+    pub fn new(accounts: Option<Arc<Mutex<Accounts>>>, auto_register: bool) -> Site {
+        Site { accounts, auto_register, throttle: Arc::default(), tokens: Arc::default(), trusted_proxies: Vec::new() }
     }
 
     fn is_proxy(&self, ip: IpAddr) -> bool {
@@ -235,7 +230,7 @@ async fn connection(mut sock: TcpStream, site: Arc<Site>) -> std::io::Result<()>
         let Some(req) = parse_request(&head) else { return Ok(()) };
         let client = site.client_ip(peer.ip(), &req);
         // account work hashes passwords on purpose slowly: keep it off the async threads
-        let (req, (status, body, ctype, mtime)) = {
+        let (req, (status, body, ctype)) = {
             let site = site.clone();
             tokio::task::spawn_blocking(move || {
                 let r = respond(&req, &site, client, Instant::now());
@@ -256,9 +251,6 @@ async fn connection(mut sock: TcpStream, site: Arc<Site>) -> std::io::Result<()>
             body.len(),
             if req.keep_alive { "keep-alive" } else { "close" }
         );
-        if let Some(m) = mtime {
-            h.push_str(&format!("Last-Modified: {}\r\n", http_date(m)));
-        }
         h.push_str("\r\n");
         let head_only = req.method.eq_ignore_ascii_case("HEAD");
         let write = async {
@@ -300,7 +292,7 @@ pub fn query(target: &str) -> Vec<(String, String)> {
 }
 
 /// The login and spell-saving scripts under `register/` (`deermuda_interop::web`).
-fn php(req: &Request, site: &Site, script: &str, ip: IpAddr, now: Instant) -> Option<(&'static str, Vec<u8>, &'static str, Option<SystemTime>)> {
+fn php(req: &Request, site: &Site, script: &str, ip: IpAddr, now: Instant) -> Option<(&'static str, Vec<u8>, &'static str)> {
     let accounts = site.accounts.as_ref()?;
     let login = web::LOGIN_SCRIPTS.contains(&script);
     if !login && script != web::SAVE_SCRIPT {
@@ -314,7 +306,7 @@ fn php(req: &Request, site: &Site, script: &str, ip: IpAddr, now: Instant) -> Op
     // too many failures from this address or for this name: answer like a wrong password, without checking
     if th.login_blocked(now, ip, &name) {
         warn!(name = %shown, %ip, "login refused: too many failed attempts (try again in 15 minutes)");
-        return Some(("200 OK", format!("{}\n", login::WRONG_PASSWORD).into_bytes(), "text/html", None));
+        return Some(("200 OK", format!("{}\n", login::WRONG_PASSWORD).into_bytes(), "text/html"));
     }
     let db = accounts.lock().unwrap_or_else(|e| e.into_inner());
     let body = match login {
@@ -357,62 +349,23 @@ fn php(req: &Request, site: &Site, script: &str, ip: IpAddr, now: Instant) -> Op
             }
         }
     };
-    Some(("200 OK", body.into_bytes(), "text/html", None))
+    Some(("200 OK", body.into_bytes(), "text/html"))
 }
 
-fn respond(req: &Request, site: &Site, ip: IpAddr, now: Instant) -> (&'static str, Vec<u8>, &'static str, Option<SystemTime>) {
+fn respond(req: &Request, site: &Site, ip: IpAddr, now: Instant) -> (&'static str, Vec<u8>, &'static str) {
     let get = req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD");
     if !get {
-        return ("405 Method Not Allowed", b"method not allowed".to_vec(), "text/plain", None);
+        return ("405 Method Not Allowed", b"method not allowed".to_vec(), "text/plain");
     }
     let path = req.target.split(['?', '#']).next().unwrap_or("/");
     let lower = path.to_ascii_lowercase();
-    if lower.strip_prefix('/') == Some(web::SERVER_IP_FILE.to_ascii_lowercase().as_str()) {
-        if let Some(ip) = &site.server_ip {
-            return ("200 OK", ip.clone().into_bytes(), "text/plain", None);
-        }
-    }
     if let Some(script) = lower.strip_prefix(&format!("/{}/register/", web::ROOT.to_ascii_lowercase())) {
         if let Some(r) = php(req, site, script, ip, now) {
             return r;
         }
     }
-    let root = &site.root;
-    match resolve(root, path).and_then(|p| std::fs::read(&p).ok().map(|d| (p, d))) {
-        Some((p, data)) => {
-            let mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
-            let ctype = match p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
-                Some("txt") => "text/plain",
-                Some("html") | Some("htm") => "text/html",
-                _ => "application/octet-stream",
-            };
-            ("200 OK", data, ctype, mtime)
-        }
-        None => {
-            debug!("HTTP 404 for {}", redact(&req.target).escape_debug());
-            ("404 Not Found", b"not found".to_vec(), "text/plain", None)
-        }
-    }
-}
-
-/// Map a URL path to a file under `root`, refusing anything that escapes it. Percent-escapes are decoded.
-pub fn resolve(root: &Path, url_path: &str) -> Option<PathBuf> {
-    let decoded = percent_decode(url_path)?;
-    let rel = Path::new(decoded.trim_start_matches(['/', '\\']));
-    let mut out = root.to_path_buf();
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(p) => out.push(p),
-            _ => return None,
-        }
-    }
-    if !out.is_file() {
-        return None;
-    }
-    // a symlink inside the served folder must not lead outside it
-    let real = std::fs::canonicalize(&out).ok()?;
-    let base = std::fs::canonicalize(root).ok()?;
-    real.starts_with(&base).then_some(out)
+    debug!("HTTP 404 for {}", redact(&req.target).escape_debug());
+    ("404 Not Found", b"not found".to_vec(), "text/plain")
 }
 
 fn percent_decode(s: &str) -> Option<String> {
@@ -471,15 +424,6 @@ mod tests {
     }
 
     #[test]
-    fn traversal_refused() {
-        let root = std::env::temp_dir();
-        assert!(resolve(&root, "/../x").is_none());
-        assert!(resolve(&root, "/%2e%2e/x").is_none());
-        assert!(resolve(&root, "/a%00b").is_none());
-        assert!(resolve(&root, "/%zz").is_none());
-    }
-
-    #[test]
     fn query_decoding() {
         let q = query("/x?name=Gekke+Mens&pass=a%26b&spellData=2.,6,19,18");
         let want: Vec<(String, String)> = [("name", "Gekke Mens"), ("pass", "a&b"), ("spelldata", "2.,6,19,18")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
@@ -491,11 +435,11 @@ mod tests {
     fn php_endpoints() {
         let accounts = Accounts::in_memory().unwrap();
         accounts.create("Deer", "pw", Some("FTiy")).unwrap();
-        let site = Site::new(std::env::temp_dir(), Some(Arc::new(Mutex::new(accounts))), false, Some("10.0.0.5".into()));
+        let site = Site::new(Some(Arc::new(Mutex::new(accounts))), false);
         let ip: IpAddr = "203.0.113.9".parse().unwrap();
         let call = |t: &str| {
             let r = Request { method: "GET".into(), target: t.into(), keep_alive: true, host: "forest.example.org".into(), forwarded_for: None, real_ip: None };
-            let (status, body, _, _) = respond(&r, &site, ip, Instant::now());
+            let (status, body, _) = respond(&r, &site, ip, Instant::now());
             (status, String::from_utf8(body).unwrap())
         };
         assert_eq!(call("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=pw"), ("200 OK", "FTiy\n4\n0,0,0,0\n0\n".into()));
@@ -505,14 +449,17 @@ mod tests {
         assert_eq!(call("/TheEndlessForest/register/saveplayerdata.php?name=Deer&pass=pw&spellData=2.,6,19,18").1, "OK\n");
         assert_eq!(call("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=pw").1, "FTiy\n4\n2.,6,19,18\n0\n");
         assert_eq!(call("/TheEndlessForest/register/nope.php").0, "404 Not Found");
-        assert_eq!(call("/TheEndlessForest/patches/server_ip.txt").1, "10.0.0.5");
+        // nothing but the endpoints: no startup files, no server_ip.txt, no path tricks
+        for p in ["/TheEndlessForest/patches/server_ip.txt", "/TheEndlessForest/News.cgr", "/../etc/passwd", "/%2e%2e/x", "/"] {
+            assert_eq!(call(p).0, "404 Not Found", "{p}");
+        }
         // successful logins issued claimable symbol tokens
         assert!(site.tokens.take(Instant::now(), b"FTiy"));
     }
 
     #[test]
     fn forwarded_for_only_from_trusted_proxies() {
-        let mut site = Site::new(std::env::temp_dir(), None, false, None);
+        let mut site = Site::new(None, false);
         site.trusted_proxies = vec!["127.0.0.1".parse().unwrap()];
         let req = |xff: Option<&str>, real: Option<&str>| parse_request(&format!(
             "GET / HTTP/1.1\r\nHost: h{}{}",
@@ -562,7 +509,7 @@ mod tests {
 
     #[test]
     fn brute_force_and_registration_limits() {
-        let site = Site::new(std::env::temp_dir(), Some(Arc::new(Mutex::new(Accounts::in_memory().unwrap()))), true, None);
+        let site = Site::new(Some(Arc::new(Mutex::new(Accounts::in_memory().unwrap()))), true);
         site.accounts.as_ref().unwrap().lock().unwrap().create("Deer", "right", Some("FTiy")).unwrap();
         let now = Instant::now();
         let call = |t: &str, ip: &str| {

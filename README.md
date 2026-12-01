@@ -10,7 +10,7 @@ You need your own installed copy of the game.
 > directed and tested by a human. Treat it as you would any early-stage code: read it before you rely on it.
 
 **Status: 0.4.1, early.** With the real client against this server, it has been verified that:
-- the client starts (its startup files are served locally) and connects (DirectPlay 8),
+- the client starts (patched, with its startup files kept locally) and connects (DirectPlay 8),
 - you can play as a guest, or log in (local accounts, created on first login by default),
 - two clients on the same PC see each other and move in real time,
 - players on different networks play together over the internet, with the server in a container (rootless Podman
@@ -23,8 +23,8 @@ The other author powers, emotes and actions, world events and LAN play are imple
 **not yet verified** in game. See [docs/PROGRESS.md](docs/PROGRESS.md).
 
 ## How it works
-The client fetches a few startup files and its login over plain HTTP, then talks to a game server over
-**DirectPlay 8** (UDP 25857). On top of DirectPlay runs Quest3D's generic "Network Manage" protocol: a relay of
+A patched client reads its startup files from local copies, logs in over plain HTTP, then talks to the game server
+over **DirectPlay 8** (UDP 25857). On top of DirectPlay runs Quest3D's generic "Network Manage" protocol: a relay of
 shared variables (positions, actions, appearance, ...) identified by GUIDs. Deermuda implements, independently:
 - a DirectPlay 8 host (wire-compatible with Windows' `dpnet.dll`; checked against the real stack),
 - a shared-variable relay that speaks the client's "Network Manage" protocol,
@@ -42,13 +42,14 @@ with confidence levels, are in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 ## Third-party content
 Deermuda ships no game files and needs none on a server. Patched clients use the copies already on the player's own
 PC. Don't put the game's files or anyone else's content (patch files, news files, art, music) on a public server or
-in a fork of this repository: sharing them is up to their owners, not to Deermuda or the people who run it. The
-optional static-file folder (`[http] root`, `serve\` by default) is git-ignored for that reason.
+in a fork of this repository: sharing them is up to their owners, not to Deermuda or the people who run it.
+Deermuda's web side serves only the login endpoints, never files.
 
 ## Clients
 Players point their game at a Deermuda server with
 **[Deermuda-Client-Patcher](https://github.com/InlandEmpire/Deermuda-Client-Patcher)**, a separate project: enter the
-server's address (no port) and apply. Deermuda itself never touches the client or the player's system.
+server's address (no port) and apply. The Network page in the game's menu then shows
+`Deermuda patch active - server: <address>`. Deermuda itself never touches the client or the player's system.
 
 ## Requirements
 - Windows with The Endless Forest 3 installed (default path `C:\Program Files (x86)\Tale of Tales\The Endless Forest 3`;

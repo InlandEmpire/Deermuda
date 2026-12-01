@@ -84,6 +84,8 @@ Guessed / unknown: see docs/PROTOCOL.md section 5 (login PHP formats, game-level
 - Old `tef-accounts.sqlite` databases are renamed to `deermuda-accounts.sqlite` on first start.
 - Clients (single PC too) are patched with Deermuda-Client-Patcher; the hosts-file redirect, the cache-copy setup
   script, the capture stub and the server's check for the game's startup files are gone.
+- The web side serves only the login endpoints (no `server_ip.txt`, no static files): Deermuda-Client-Patcher 0.3
+  always uses local copies of the startup files.
 
 ## Over the internet (0.3.3, 2026-11-30)
 - The container image built and ran with rootless Podman on Fedora (hardening options as in docs/DOCKER.md), on

@@ -5,6 +5,11 @@
   server image (0.3.3) built and run in rootless Podman on Fedora, directly on port 80. The README, DOCKER.md,
   SECURITY.md and PROGRESS.md no longer call the container untested. Still untried: Docker Engine with Compose,
   the Quadlet service unit, and the "Behind nginx" setups.
+- The web side serves only the login and spell-saving endpoints: `server_ip.txt` and static files are gone, with
+  `[http] root`, `[http] server_ip`, `--serve` and `DEERMUDA_SERVER_IP` (remove them from your `deermuda.toml`; the
+  server refuses unknown keys). Clients patched by Deermuda-Client-Patcher 0.3 always keep their startup files
+  locally; a client patched by tef-modder 0.2 with "local copies" off needs to be patched again.
+- Docs: the README links Deermuda-Client-Patcher and mentions the line it adds to the game's Network page.
 
 ## 0.4.0 (early)
 - The project is now **Deermuda**: an original server compatible with The Endless Forest 3, containing none of its

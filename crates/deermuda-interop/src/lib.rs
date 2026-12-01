@@ -102,9 +102,6 @@ pub mod web {
     pub const LOGIN_SCRIPTS: [&str; 2] = ["logingetdata.php", "logingetdatadev.php"];
     /// Spell saving script under `register/`.
     pub const SAVE_SCRIPT: &str = "saveplayerdata.php";
-    /// The file that tells the client which game server to connect to (asked for only when the patched client
-    /// fetches its startup files from the server instead of using local copies).
-    pub const SERVER_IP_FILE: &str = "TheEndlessForest/patches/server_ip.txt";
 }
 
 /// Author powers: what each `Author Power Request val` number does in the client, and how it reads its value.
@@ -178,7 +175,7 @@ mod tests {
     fn tables_are_consistent() {
         assert_eq!(powers::POWERS.len(), 25);
         assert!(powers::POWERS.iter().enumerate().all(|(i, p)| p.id as usize == i + 1));
-        assert!(web::SERVER_IP_FILE.starts_with(web::ROOT));
+        assert!(web::LOGIN_SCRIPTS.iter().all(|s| s.ends_with(".php")));
         assert_eq!(session::APP_GUID[0..4], 0x8E494221u32.to_le_bytes());
     }
 }
