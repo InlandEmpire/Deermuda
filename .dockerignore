@@ -6,7 +6,7 @@ logs
 *.sqlite
 *.sqlite-*
 *.log
-tef.toml
+deermuda.toml
 .git
 .claude
 .vscode

@@ -1,20 +1,20 @@
 # docker compose up -d --build      (see docs/DOCKER.md before opening ports to the internet)
 services:
-  tef:
+  deermuda:
     build: .
-    image: tef-server:0.3.3
-    container_name: tef-server
+    image: deermuda:0.4.0
+    container_name: deermuda
     restart: unless-stopped
     init: true
     ports:
       # login + bootstrap. Must be host port 80: the game's login fails with host:port addresses (its web cache
       # can't store "host:port"). Rootless Podman needs net.ipv4.ip_unprivileged_port_start=80 (docs/DOCKER.md).
-      - "${TEF_HTTP_PORT:-80}:8080/tcp"
+      - "${DEERMUDA_HTTP_PORT:-80}:8080/tcp"
       - "25857:25857/udp"   # DirectPlay (the game always uses this port)
     environment:
       # What patches/server_ip.txt answers: the public name or IP clients connect to. Patched clients
-      # (tef-modder, local copies) never ask for it; set it for online-mode / hosts-file clients.
-      TEF_SERVER_IP: ""
+      # (Deermuda-Client-Patcher, local copies) never ask for it; set it only for clients patched with local copies off.
+      DEERMUDA_SERVER_IP: ""
     volumes:
       # Everything the server writes (accounts database) and reads (the game's networkValues.cgr, optional
       # bootstrap files). Must be writable by uid 10001: `sudo chown -R 10001:10001 docker-data`.
@@ -35,6 +35,6 @@ services:
     logging:
       driver: json-file
       options: { max-size: "10m", max-file: "5" }
-    # keep stdin open so `docker attach tef-server` reaches the server console (detach: Ctrl+P, Ctrl+Q)
+    # keep stdin open so `docker attach deermuda` reaches the server console (detach: Ctrl+P, Ctrl+Q)
     stdin_open: true
     tty: true

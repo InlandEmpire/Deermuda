@@ -1,0 +1,19 @@
+﻿[package]
+name = "deermuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Deermuda: an original multiplayer server compatible with The Endless Forest 3 (DirectPlay 8 host, shared-variable relay, web login)"
+
+[dependencies]
+deermuda-interop = { path = "../deermuda-interop" }
+deermuda-proto = { path = "../deermuda-proto" }
+deermuda-cgr = { path = "../deermuda-cgr" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+toml.workspace = true
+rusqlite = { version = "0.31", features = ["bundled"] }
+sha2 = "0.11"

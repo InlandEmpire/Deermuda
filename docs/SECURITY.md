@@ -1,6 +1,6 @@
-# Security notes for running tef-server on the internet
+# Security notes for running Deermuda on the internet
 
-tef-server is meant to be reachable by strangers: anyone with a patched game client and your address. This page
+Deermuda is meant to be reachable by strangers: anyone with a patched game client and your address. This page
 covers what the server protects against, what it cannot, and how it was checked. Deployment steps are in
 [DOCKER.md](DOCKER.md).
 
@@ -52,7 +52,7 @@ console (stdin; `docker attach`).
   - responses must be sent within 30 s;
   - at most 100 requests per connection.
 - **Behind a reverse proxy:** `X-Forwarded-For` / `X-Real-IP` are only believed from addresses in
-  `[http] trusted_proxies` (or `TEF_TRUSTED_PROXIES`). The rightmost entry is used, the one the proxy added, so
+  `[http] trusted_proxies` (or `DEERMUDA_TRUSTED_PROXIES`). The rightmost entry is used, the one the proxy added, so
   a client can't pick its own address. A whole network may be trusted (for nginx in a Docker container, whose address
   changes), but only a private one (10.x, 172.16–31.x, 192.168.x, 127.x, fc00::/7). The server refuses to start
   with a public network or `0.0.0.0/0`. Everyone else's headers are ignored.

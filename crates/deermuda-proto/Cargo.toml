@@ -1,0 +1,12 @@
+﻿[package]
+name = "deermuda-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Wire formats: DirectPlay 8 transport/core messages and the Quest3D 'Network Manage' shared-variable messages"
+
+[dependencies]
+
+[dev-dependencies]
+deermuda-interop = { path = "../deermuda-interop" }

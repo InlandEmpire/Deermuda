@@ -1,4 +1,4 @@
-# End-to-end check of tef-server against the real Microsoft DirectPlay stack (dpnet.dll), no game needed.
+# End-to-end check of deermuda against the real Microsoft DirectPlay stack (dpnet.dll), no game needed.
 # Two dptest clients (bravo = slot 1, then alpha = slot 2; slot 0 is the server's) connect; alpha registers an item and publishes two values; bravo must
 # receive both, relayed by the server, plus the join/leave broadcasts. Everything stays on this machine
 # (UDP test port, DirectPlay NAT traversal disabled). No admin needed.
@@ -6,9 +6,9 @@ param([int]$Port = 25870)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $dp = Join-Path $root 'target\dptest\dptest.exe'
-$srvExe = Join-Path $root 'target\debug\tef-server.exe'
+$srvExe = Join-Path $root 'target\debug\deermuda.exe'
 if (-not (Test-Path $dp)) { & (Join-Path $PSScriptRoot 'build.ps1') }
-if (-not (Test-Path $srvExe)) { Push-Location $root; cargo build -p tef-server; Pop-Location }
+if (-not (Test-Path $srvExe)) { Push-Location $root; cargo build -p deermuda; Pop-Location }
 $tmp = Join-Path $root 'target\e2e'; New-Item -ItemType Directory -Force $tmp | Out-Null
 # isolated database (never the real one)
 Remove-Item "$tmp\e2e.sqlite" -ErrorAction SilentlyContinue

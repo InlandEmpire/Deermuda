@@ -85,6 +85,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "deermuda"
+version = "0.4.0"
+dependencies = [
+ "deermuda-cgr",
+ "deermuda-interop",
+ "deermuda-proto",
+ "rusqlite",
+ "serde",
+ "sha2",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "deermuda-cgr"
+version = "0.4.0"
+dependencies = [
+ "deermuda-interop",
+ "deermuda-proto",
+]
+
+[[package]]
+name = "deermuda-interop"
+version = "0.4.0"
+
+[[package]]
+name = "deermuda-proto"
+version = "0.4.0"
+dependencies = [
+ "deermuda-interop",
+]
+
+[[package]]
 name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -414,39 +449,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
-]
-
-[[package]]
-name = "tef-capture"
-version = "0.3.3"
-dependencies = [
- "tokio",
-]
-
-[[package]]
-name = "tef-cgr"
-version = "0.3.3"
-dependencies = [
- "tef-proto",
-]
-
-[[package]]
-name = "tef-proto"
-version = "0.3.3"
-
-[[package]]
-name = "tef-server"
-version = "0.3.3"
-dependencies = [
- "rusqlite",
- "serde",
- "sha2",
- "tef-cgr",
- "tef-proto",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

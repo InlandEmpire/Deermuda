@@ -1,15 +1,15 @@
 /*
  * dptest: a tiny harness around the *real* Microsoft DirectPlay 8 (dpnet.dll), used to
  *  (a) produce ground-truth DirectPlay wire traffic (real client <-> real server, through a logging relay), and
- *  (b) test tef-server with the same DirectPlay stack and send flags the Endless Forest client uses.
+ *  (b) test deermuda with the same DirectPlay stack and send flags the client uses.
  *
- * No DirectX SDK headers needed: the few COM interfaces used are declared below with the vtable
- * layout confirmed against the game's network channel DLL (Connect=+1Ch, Send=+20h, SendTo=+38h, ...).
+ * No DirectX SDK headers needed: the few COM interfaces used are declared below, in the method order of
+ * Microsoft's public DirectPlay 8 interfaces (dplay8.h).
  *
  * Build (32-bit, like the game):  tools\dptest\build.ps1
  *
  * Usage:
- *   dptest server <port> [seconds]                 host a client/server session (app GUID of TEF)
+ *   dptest server <port> [seconds]                 host a client/server session (the game's app GUID)
  *   dptest client <host> <port> <script> [name]    enumerate + connect, run a script, close
  * Script is a comma-separated list of steps:
  *   sleep:<ms>                 wait
@@ -37,8 +37,8 @@ static const GUID CLSID_DirectPlay8Server  = {0xDA825E1B,0x6830,0x43D7,{0x83,0x5
 static const GUID IID_IDirectPlay8Server   = {0x5102DACE,0x241B,0x11D3,{0xAE,0xA7,0x00,0x60,0x97,0xB0,0x14,0x11}};
 static const GUID CLSID_DirectPlay8Address = {0x934A9523,0xA3CA,0x4BC5,{0xAD,0xA0,0xD6,0xD9,0x5D,0x97,0x94,0x21}};
 static const GUID IID_IDirectPlay8Address  = {0x83783300,0x4063,0x4C8A,{0x9D,0xB3,0x82,0x83,0x0A,0x7F,0xEB,0x31}};
-/* The Endless Forest application GUID (engine/network/Common/Session ID.cgr, also on the wire). */
-static const GUID TEF_APP_GUID = {0x8E494221,0xD959,0x4B2F,{0xBE,0xDD,0x88,0x12,0xF8,0xD0,0xB0,0x5E}};
+/* The game's DirectPlay application GUID (crates/deermuda-interop, session::APP_GUID). */
+static const GUID APP_GUID = {0x8E494221,0xD959,0x4B2F,{0xBE,0xDD,0x88,0x12,0xF8,0xD0,0xB0,0x5E}};
 
 typedef struct {
     DWORD dwSize, dwFlags;
@@ -77,7 +77,7 @@ typedef struct {
     void *GetApplicationDesc;
     HRESULT (STDMETHODCALLTYPE *SetClientInfo)(IDP8Client*, const DPN_PLAYER_INFO*, PVOID, DPNHANDLE*, DWORD);
     void *GetServerInfo, *GetServerAddress;
-    HRESULT (STDMETHODCALLTYPE *Close)(IDP8Client*, DWORD);   /* +38h, as called by the game's DX8_Client::DisconnectClient */
+    HRESULT (STDMETHODCALLTYPE *Close)(IDP8Client*, DWORD);
     void *rest[7];
 } IDP8ClientVtbl;
 struct IDP8Client { IDP8ClientVtbl *v; };
@@ -211,7 +211,7 @@ static int run_server(int port, int seconds)
     dev = make_addr(url);
     memset(&ad, 0, sizeof ad);
     /* NODPNSVR (0x40): don't register with the DPNSVR enum-forwarding service (not running on modern Windows) */
-    ad.dwSize = sizeof ad; ad.dwFlags = DPNSESSION_CLIENT_SERVER | 0x40; ad.guidApplication = TEF_APP_GUID;
+    ad.dwSize = sizeof ad; ad.dwFlags = DPNSESSION_CLIENT_SERVER | 0x40; ad.guidApplication = APP_GUID;
     ad.pwszSessionName = L"dptest";
     hr = g_server->v->Host(g_server, &ad, &dev, 1, NULL, NULL, NULL, 0);
     out("Host port=%d hr=%08lx", port, hr);
@@ -250,7 +250,7 @@ static int run_client(const char *host, int port, const char *script, const char
     hostAddr = make_addr(url);
     /* traversalmode=0: no UPnP/NAT probing of the router; everything stays on this machine */
     dev = make_addr("x-directplay:/provider=%7BEBFE7BA0-628D-11D2-AE0F-006097B01411%7D;traversalmode=0");
-    memset(&ad, 0, sizeof ad); ad.dwSize = sizeof ad; ad.guidApplication = TEF_APP_GUID;
+    memset(&ad, 0, sizeof ad); ad.dwSize = sizeof ad; ad.guidApplication = APP_GUID;
     /* like the game: enumerate, then connect to the first response */
     hr = c->v->EnumHosts(c, &ad, hostAddr, dev, NULL, 0, 5, 1000, 1000, NULL, &h, 0);
     out("EnumHosts hr=%08lx", hr);

@@ -1,4 +1,4 @@
-# Checks from a player's PC whether a tef-server is reachable: the login port (TCP) and the game port (UDP 25857).
+# Checks from a player's PC whether a deermuda is reachable: the login port (TCP) and the game port (UDP 25857).
 # Sends one harmless HTTP request and one DirectPlay "is there a server?" query (what the game sends first).
 # Usage:  powershell -ExecutionPolicy Bypass -File tools\check-server.ps1 -Server 192.168.1.50   (-HttpPort only for testing; clients need 80)
 param(
@@ -9,7 +9,7 @@ param(
 
 $ok = $true
 
-# 1. login port: any answer from tef-server (a 404 for this path) proves the TCP port is reachable
+# 1. login port: any answer from deermuda (a 404 for this path) proves the TCP port is reachable
 Write-Host "HTTP  ${Server}:${HttpPort} ... " -NoNewline
 try {
     $r = Invoke-WebRequest -UseBasicParsing "http://${Server}:${HttpPort}/TheEndlessForest/" -TimeoutSec 6
@@ -19,10 +19,10 @@ try {
     $resp = $_.Exception.Response
     if ($resp) {
         $srv = $resp.Headers['Server']
-        $tef = $resp.Headers['X-Tef-Server']
-        if ($tef -and $srv -ne 'tef-server') { Write-Host "ok (tef-server $tef behind $srv answered $([int]$resp.StatusCode))" -ForegroundColor Green }
-        elseif ($srv -eq 'tef-server') { Write-Host "ok (tef-server answered $([int]$resp.StatusCode))" -ForegroundColor Green }
-        else { Write-Host "something else answered ($([int]$resp.StatusCode), server: $srv) - not tef-server: wrong port, or nginx doesn't forward /TheEndlessForest/ to it?" -ForegroundColor Yellow; $ok = $false }
+        $ver = $resp.Headers['X-Deermuda']
+        if ($ver -and $srv -ne 'deermuda') { Write-Host "ok (deermuda $ver behind $srv answered $([int]$resp.StatusCode))" -ForegroundColor Green }
+        elseif ($srv -eq 'deermuda') { Write-Host "ok (deermuda answered $([int]$resp.StatusCode))" -ForegroundColor Green }
+        else { Write-Host "something else answered ($([int]$resp.StatusCode), server: $srv) - not deermuda: wrong port, or nginx doesn't forward /TheEndlessForest/ to it?" -ForegroundColor Yellow; $ok = $false }
     } else {
         Write-Host "NO ANSWER ($($_.Exception.Status))" -ForegroundColor Red
         Write-Host "      port not reachable: server not running, wrong port mapping (-p ${HttpPort}:8080), firewall, or router forward"
@@ -57,11 +57,11 @@ try {
 
 if ($ok) {
     if ($HttpPort -ne 80) {
-        Write-Host "Both ports reach tef-server, BUT clients need login on port 80: with ${Server}:${HttpPort} the game's login fails" -ForegroundColor Yellow
+        Write-Host "Both ports reach deermuda, BUT clients need login on port 80: with ${Server}:${HttpPort} the game's login fails" -ForegroundColor Yellow
         Write-Host "(""Something went wrong"") because its web cache can't store host:port names. Publish -p 80:8080 and patch with just ${Server}."
         exit 1
     }
-    Write-Host "Both ports reach tef-server. If the game still doesn't connect, re-apply tef-modder with server ${Server} (no port)."
+    Write-Host "Both ports reach deermuda. If the game still doesn't connect, re-apply Deermuda-Client-Patcher with server ${Server} (no port)."
     exit 0
 }
 exit 1

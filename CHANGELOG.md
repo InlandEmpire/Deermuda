@@ -1,10 +1,33 @@
 # Changelog
 
+## 0.4.0 (early)
+- The project is now **Deermuda**: an original server compatible with The Endless Forest 3, containing none of its
+  code or assets. Crates `deermuda`, `deermuda-proto`, `deermuda-cgr`; binary `deermuda`;
+  config `deermuda.toml`; database `deermuda-accounts.sqlite`; environment variables `DEERMUDA_SERVER_IP`,
+  `DEERMUDA_TRUSTED_PROXIES`, `DEERMUDA_HTTP_PORT`; container, image and Quadlet unit `deermuda`
+  (`docker/deermuda.container`, config in the image at `/etc/deermuda/deermuda.toml`).
+- New crate `deermuda-interop`: every fact about the client (application GUID, network variable names, web paths
+  and reply texts, author power table) now lives there, apart from the server's own code.
+- `deermuda-cgr` only reads: the `.cgr` writer is test-only.
+- Clients are patched with [Deermuda-Client-Patcher](https://github.com/InlandEmpire/Deermuda-Client-Patcher), also
+  for single-PC play (server `127.0.0.1`). The server no longer knows or redirects the client's original web host:
+  removed `tools/hosts.ps1`, `tools/setup-serve.ps1`, the `deermuda-capture` stub and the startup check for the
+  game's startup files. The HTTP side serves the login endpoints, `server_ip.txt` and, optionally, whatever static
+  files the operator puts in `[http] root`.
+- Docs: README "Third-party content" (don't put the game's files or anyone else's content on a public server);
+  protocol notes without DLL names, addresses or internal function names.
+- Upgrading from 0.3.3: the server renames an existing `tef-accounts.sqlite` next to the configured database to
+  `deermuda-accounts.sqlite` on first start, so accounts and world state are kept. Rename `tef.toml` to
+  `deermuda.toml` and `TEF_*` variables to `DEERMUDA_*`. Podman: remove the old unit
+  (`systemctl --user stop tef-server`, delete `~/.config/containers/systemd/tef-server.container`), build
+  `deermuda:0.4.0`, copy `docker/deermuda.container`, and check its `Volume=` path (it now expects
+  `~/Deermuda/docker-data`).
+
 ## 0.3.3 (early)
-- Trusted proxies (`[http] trusted_proxies`, `TEF_TRUSTED_PROXIES`) may be a network, such as nginx's Docker network
+- Trusted proxies (`[http] trusted_proxies`, `DEERMUDA_TRUSTED_PROXIES`) may be a network, such as nginx's Docker network
   (`172.18.0.0/16`), whose container gets a new address on each restart. Only private networks are accepted:
   public ones, wider ranges and `0.0.0.0/0` stop the server at startup.
-- Docs: nginx running in a Docker container. Covers finding its network, running tef-server on the network's
+- Docs: nginx running in a Docker container. Covers finding its network, running Deermuda on the network's
   gateway address, where the config goes, reloading inside the container, and giving the game its own container
   port, so opening port 80 never exposes the other sites past Cloudflare.
 
@@ -17,8 +40,8 @@
 - The Quadlet unit has the "behind nginx" lines ready to uncomment.
 
 ## 0.3.1 (early)
-- Running behind a reverse proxy (nginx on port 80): `[http] trusted_proxies` / `TEF_TRUSTED_PROXIES`; real client
-  addresses from `X-Forwarded-For` for the per-address limits. Responses carry `X-Tef-Server: <version>`.
+- Running behind a reverse proxy (nginx on port 80): `[http] trusted_proxies` / `DEERMUDA_TRUSTED_PROXIES`; real client
+  addresses from `X-Forwarded-For` for the per-address limits. Responses carry `X-Deermuda: <version>`.
 - `tools/check-server.ps1`: checks the login and game ports from a player's PC (also through nginx).
 - The log names the first game query from each address, and the variable in rejected client writes.
 - Docs: patched clients need login on port 80. With `host:port` the game's login fails ('Something went
@@ -57,7 +80,7 @@ Ready to run on the internet (see [docs/SECURITY.md](docs/SECURITY.md) and [docs
   acts as an author through two reserved player slots that stay active while idle. For the twin gods and the god
   sphere they appear as two deer at the spawn point (where the latest joining player appeared, or `[author] spawn`
   in the config), so the gods have somewhere to appear. All 25 powers
-  are decoded from the game's graphs, with named types and values. Persistent powers (night, weather, forest, tint,
+  are worked out, with named types and values. Persistent powers (night, weather, forest, tint,
   music, twin gods) are saved and replayed to players who join later. Guide: [docs/POWERS.md](docs/POWERS.md).
 - Console commands and their replies are written to the log (account passwords redacted).
 - The live console's `who`, `kick`, `world`, `account ...` and `shutdown` are unchanged.
@@ -66,11 +89,11 @@ Ready to run on the internet (see [docs/SECURITY.md](docs/SECURITY.md) and [docs
 First public version.
 - DirectPlay 8 host compatible with the system `dpnet.dll` client: enumeration, connect handshake, acknowledgements
   (cumulative + selective), retransmission, fragmentation, keep-alive, graceful disconnects, timeouts.
-- Quest3D "Network Manage" server (`DX8_Server` reimplementation): item registration and relay, player slots
+- Shared-variable relay for the client's Quest3D "Network Manage" protocol: item registration and relay, player slots
   (slot 0 reserved for the server), groups, item control, large packages, server clock.
-- HTTP bootstrap for the files the client fetches from tale-of-tales.com, served from `serve/`.
+- HTTP bootstrap: serves the client's startup files from a local `serve/` folder.
 - Web login (`logingetdata.php`) and spell saving (`saveplayerdata.php`) backed by SQLite accounts, auto-register
   option, admin flag (CLI/console only); server-side symbol publication after login.
 - World state: server-owned network variables persisted and settable from the console.
-- Live console (`who`, `kick`, `world`, `account ...`, `shutdown`), offline `tef-server account ...` CLI.
+- Live console (`who`, `kick`, `world`, `account ...`, `shutdown`), offline `deermuda account ...` CLI.
 - Docker files (untested).

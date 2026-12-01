@@ -1,0 +1,11 @@
+﻿[package]
+name = "deermuda-cgr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Reads the network variable table from the user's own installed copy of the game (Quest3D .cgr format)"
+
+[dependencies]
+deermuda-interop = { path = "../deermuda-interop" }
+deermuda-proto = { path = "../deermuda-proto" }

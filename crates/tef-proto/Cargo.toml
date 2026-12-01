@@ -1,9 +1,0 @@
-﻿[package]
-name = "tef-proto"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-publish.workspace = true
-description = "Wire formats used by The Endless Forest 3: DirectPlay 8 transport/core and the Quest3D 'Network Manage' messages"
-
-[dependencies]

@@ -6,12 +6,12 @@
 *.etl
 *.pcapng
 
-# game data and Tale of Tales service files copied from the client's cache by tools/setup-serve.ps1
+# optional static files for the HTTP side.
 /serve/
 /docker-data/
 
 # local server state
-tef.toml
+deermuda.toml
 *.sqlite
 *.sqlite-journal
 *.sqlite-wal

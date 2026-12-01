@@ -1,0 +1,184 @@
+//! Interface facts for compatibility with The Endless Forest 3 (v3.41) client.
+//!
+//! Everything Deermuda has to know about the client it talks to lives here, apart from the server's own code: the
+//! identifiers, table and column names, file paths, reply texts and value meanings the client expects. They were
+//! learned by observing the client's network traffic and by reading the user's own installed copy, only as far as
+//! needed for interoperability. This crate contains no game code and no game assets; the rest of Deermuda is an
+//! original, generic implementation that takes its game-specific values from here.
+
+#![forbid(unsafe_code)]
+
+/// The DirectPlay session the client looks for.
+pub mod session {
+    /// DirectPlay `guidApplication` the client enumerates and connects with, in wire byte order
+    /// (8E494221-D959-4B2F-BEDD-8812F8D0B05E).
+    pub const APP_GUID: [u8; 16] = [0x21, 0x42, 0x49, 0x8e, 0x59, 0xd9, 0x2f, 0x4b, 0xbe, 0xdd, 0x88, 0x12, 0xf8, 0xd0, 0xb0, 0x5e];
+    /// UDP port the client sends its game traffic to (fixed in the client).
+    pub const GAME_PORT: u16 = 25857;
+    /// Player slots the original server announced to every client.
+    pub const DEFAULT_SLOTS: u32 = 63;
+}
+
+/// Where the client is installed, and the one file of it the server reads (from the user's own copy).
+pub mod install {
+    /// Default install folder on Windows.
+    pub const DEFAULT_DIR: &str = r"C:\Program Files (x86)\Tale of Tales\The Endless Forest 3";
+    /// The network variable table, relative to the install folder.
+    pub const NETWORK_VALUES: [&str; 4] = ["engine", "network", "Common", "networkValues.cgr"];
+}
+
+/// The client's network variable tables (Array Tables in `networkValues.cgr`; row = player slot).
+pub mod tables {
+    /// Per-player variables, plus the server-owned world columns at row 0.
+    pub const PLAYER_DATA: &str = "PlayerData";
+    /// The authors' power variables.
+    pub const AUTHOR_DATA: &str = "Author Data";
+    /// Rows of the PlayerData table: the hard upper bound for player slots.
+    pub const PLAYER_ROWS: u32 = 122;
+    /// Rows of the Author Data table.
+    pub const AUTHOR_ROWS: usize = 121;
+    /// Network group of ordinary variables.
+    pub const GROUP_DEFAULT: &[u8] = b"Default";
+
+    /// The symbol a player wears (published by the server after a web login).
+    pub const SYMBOL: &str = "symbol text";
+    /// Set by the client to `ClientBasedLogin\r\n<symbol>` after a web login.
+    pub const PASSWORD: &str = "password text";
+    /// The name the player typed when logging in.
+    pub const LOGIN: &str = "login text";
+    pub const DEER_MATRIX: &str = "Deer matrix";
+    pub const LOOK_AT_MATRIX: &str = "Look at matrix";
+
+    /// PlayerData columns that describe how a deer looks (copied to the server's author deer).
+    pub const LOOK_COLUMNS: [&str; 9] =
+        ["Deer State val", "Body Type val", "Antlers Type net val", "Mask Type net val", "Age netval", "Account mx", "Client Version netval", "Framerate netval", "Action ID val"];
+
+    /// PlayerData columns the server owns, read by every client at row 0, with Deermuda's console names.
+    pub const WORLD_COLUMNS: &[(&str, &str)] = &[
+        ("Graves Configuration", "graves"),
+        ("Stones Configuration", "stones"),
+        ("Message from Server", "message"),
+        ("Souls Released", "souls-released"),
+        ("Souls Converted", "souls-converted"),
+    ];
+
+    /// Author Data columns.
+    pub const AUTHOR_REQUEST: &str = "Author Power Request val";
+    pub const AUTHOR_VALUE: &str = "Author Power Data val";
+    pub const AUTHOR_MATRIX: &str = "Author Power Data matrix";
+    pub const AUTHOR_TEXT: &str = "Author Power Data text";
+    pub const AUTHOR_TRIGGER: &str = "Author Power trigger";
+    /// The persistent power state CSV, read by joining clients at row 0.
+    pub const AUTHOR_STATE: &str = "Author Power State text";
+
+    /// Network channel type names and how their values look on the wire.
+    pub const CHANNEL_TEXT: &str = "Network Text";
+    pub const CHANNEL_VALUE: &str = "Network Value";
+    pub const CHANNEL_MATRIX: [&str; 2] = ["Network Matrix", "NetworkMatrix"];
+}
+
+/// The login exchange.
+pub mod login {
+    /// Prefix of the `password text` value the client sets after a web login: `ClientBasedLogin\r\n<symbol>`.
+    pub const CLIENT_BASED_LOGIN: &[u8] = b"ClientBasedLogin";
+    /// The symbol a guest's client sets for itself.
+    pub const NO_SYMBOL: &[u8] = b"no symbol";
+    /// First row of the login reply when the password is wrong / the name is unknown (compared literally).
+    pub const WRONG_PASSWORD: &str = "Wrong password.";
+    pub const PLEASE_REGISTER: &str = "Please register.";
+    /// Age row of the login reply (4 = adult).
+    pub const DEFAULT_AGE: i64 = 4;
+    /// Spell data row: antlers, mask, skin, body.
+    pub const DEFAULT_SPELLS: &str = "0,0,0,0";
+    /// Ticket row: no festival ticket.
+    pub const NO_TICKET: &str = "0";
+}
+
+/// The HTTP side: paths a patched client requests from the server it was pointed at.
+pub mod web {
+    /// Folder the client's paths start with.
+    pub const ROOT: &str = "TheEndlessForest";
+    /// Login scripts under `register/` (lowercased; the client also uses a DEV variant).
+    pub const LOGIN_SCRIPTS: [&str; 2] = ["logingetdata.php", "logingetdatadev.php"];
+    /// Spell saving script under `register/`.
+    pub const SAVE_SCRIPT: &str = "saveplayerdata.php";
+    /// The file that tells the client which game server to connect to (asked for only when the patched client
+    /// fetches its startup files from the server instead of using local copies).
+    pub const SERVER_IP_FILE: &str = "TheEndlessForest/patches/server_ip.txt";
+}
+
+/// Author powers: what each `Author Power Request val` number does in the client, and how it reads its value.
+pub mod powers {
+    /// What a power reads.
+    #[derive(Debug, Clone, Copy)]
+    pub struct Power {
+        /// Power number = the `Author Power Request val` that runs it.
+        pub id: u32,
+        /// Deermuda's console name.
+        pub name: &'static str,
+        /// Uses `Author Power Data matrix` as the place it happens.
+        pub at_position: bool,
+        /// Uses `Author Power Data text`.
+        pub text: bool,
+        /// State column in `Author Power State text` (persistent powers).
+        pub state: Option<usize>,
+        /// What the value means.
+        pub value: &'static str,
+    }
+
+    const fn p(id: u32, name: &'static str, at_position: bool, text: bool, state: Option<usize>, value: &'static str) -> Power {
+        Power { id, name, at_position, text, state, value }
+    }
+
+    pub const POWERS: &[Power] = &[
+        p(1, "rock", true, false, None, "type.size: 1 rock, 2 disco ball, 3 cage, 4 idol, 5 star, 6-9 drops; fraction = size (1.5)"),
+        p(2, "ribbon", true, false, None, "1 blue, 2 fire, 3 party flags, 4 poppies, 5 fence, 6 stone, 7 rainbow, 8 symbols, 9 dandelions"),
+        p(3, "night", false, false, Some(3), "0.01..0.99 = night intensity, only the fraction counts (0.8 deep night); -1 = normal (persistent)"),
+        p(4, "news", false, true, None, "shows the text: power news text Hello"),
+        p(5, "burst", true, false, None, "1 squirrel, 2 dove, 3 bat, 4 branch, 5 frog, 6-9 other bursts"),
+        p(6, "rain", false, false, Some(6), "0..1 = rain (amount, 1 = full); 1.01..2 = snow (fraction = strength, 1.8); 0 = clear; 3 / -3 = moon on / off (persistent)"),
+        p(7, "explosion", true, false, None, "flower.strength: 1 daisy, 2 iris, 3 rose, 4 water lily, 5 rose & stem, 6 dandelion puff, 7 reed, 8 fern, 9 poppy (3.5)"),
+        p(8, "forest", false, false, Some(8), "digits: ones = alternative tube trees, tens = pine trees, hundreds = poplars (111 = all, 0 = normal) (persistent)"),
+        p(9, "growring", true, false, None, "1 poppy grass, 2 running grass, 3 dandelions, 4 hyacinths, 5 tall grass"),
+        p(10, "soul", true, false, None, "any non-zero: a soul at the place"),
+        p(11, "title", false, false, None, "1 Abiogenesis, 2 credits, 3 Wereldvrede, 4 festival title"),
+        p(12, "tint", false, false, Some(12), "0 neutral, 2 shaky hologram, 3 night vision, 4 old photo, 5 brown, 6 nuclear, 7 bright, 8 desaturated, 9 psychedelic (persistent)"),
+        p(13, "shadow", true, false, None, "type (names unknown; try 1-9)"),
+        p(14, "present", true, false, None, "any non-zero: a present that opens when a deer comes near"),
+        p(15, "lightning", true, false, None, "1 blue, 2 stylized, 3-9 other kinds"),
+        p(16, "avatar", false, false, None, "(does nothing in the 3.41 client)"),
+        p(17, "apparition", true, false, None, "1 girl, 2 idol, 3 small grave, 4 goldfish, 5 rainbow, 6 poppies, 7 bed grave, 8 ruin, 9 big dandelion, 10 fog grid, 11 candles"),
+        p(18, "apparition2", true, false, None, "apparition type + 9: 1 fog grid, 2 candles"),
+        p(19, "sound", true, false, None, "1 tarzan, 2 tiger, 3 wolf, 4 church bell, 5 ship horn, 6 wind"),
+        p(20, "music", false, false, Some(20), "2 Do a Deer, 3 The Twin Gods, 4 Happy Flowers, 5 Silly Mushroom, 6 Sad Song, 7 Fear Stuff, 8 Snow, 9/10 Violent fast/slow, 11 New Fear, 12 Banjo, 13 Rest; -1 = stop? (persistent)"),
+        p(21, "twingods", false, false, Some(21), "> 0 = the flying twin gods follow the last two authors (who need a deer; see docs/POWERS.md) (persistent)"),
+        p(22, "music2", false, false, Some(20), "same as music (same state)"),
+        p(23, "overlay", false, false, None, "1 black screen, 2 butterflies, 3 roaring deer"),
+        p(24, "godsphere", false, false, None, "1 dove, 2 bubble, 3-9 spheres; drawn between the twin gods (see docs/POWERS.md)"),
+        p(25, "moodloop", false, false, Some(25), "1-7 'Other World' sound loops (not replayed to late joiners)"),
+    ];
+
+    /// State column of the twin gods (power 21).
+    pub const TWIN_GODS_STATE: usize = 21;
+
+    /// Request value of an idle author: > 0 (an active author) but truncating to 0, which runs nothing.
+    /// (The client runs power `trunc(request)`; 0 = nothing.)
+    pub const IDLE_REQUEST: f32 = 0.25;
+
+    /// Default persistent state text: an empty field, then the state of powers 0..20 (field i+1 = state i;
+    /// joining clients read fields 1..22 into states 0..21). Night (3) defaults to -1.
+    pub const DEFAULT_STATE: &str = ",0,0,0,-1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tables_are_consistent() {
+        assert_eq!(powers::POWERS.len(), 25);
+        assert!(powers::POWERS.iter().enumerate().all(|(i, p)| p.id as usize == i + 1));
+        assert!(web::SERVER_IP_FILE.starts_with(web::ROOT));
+        assert_eq!(session::APP_GUID[0..4], 0x8E494221u32.to_le_bytes());
+    }
+}

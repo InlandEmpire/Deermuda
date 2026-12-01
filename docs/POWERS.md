@@ -1,12 +1,11 @@
 # Author powers
 
-In the original Endless Forest, the developers ("authors") could change the forest live: weather, night, music,
-presents, lightning, ghostly apparitions and more. Every player's game still contains this code. tef-server acts as an
-author, so you can trigger the same powers from the server console.
+The client can show live effects that an "author" triggers for everyone: weather, night, music, presents,
+lightning, ghostly apparitions and more. Deermuda acts as an author, so you can trigger them from the server console.
 
-The values below were read out of the game's own graphs (`engine/Management/AuthorPowerManager.cgr` and
-`data/Powers/*.cgr`). Rain, snow, clear weather, night and sound have been seen working in game. The rest are
-decoded but **not yet tried**. If a value does nothing, or something else than described, please report it.
+The numbers and values below are what the client does with each power number (the table lives in
+`crates/deermuda-interop`). Rain, snow, clear weather, night and sound have been seen working in game. The rest are
+worked out but **not yet tried**. If a value does nothing, or something else than described, please report it.
 
 ## Using the console
 
@@ -53,10 +52,10 @@ powers (lightning, presents, sounds, ...) only happen for the players who are on
 | 10 | soul `[place]` | any number: a soul appears | `power soul` |
 | 11 | title | big on-screen title: 1 "Abiogenesis", 2 credits, 3 "Wereldvrede", 4 festival title | `power title 1` |
 | 12 | tint `[saved]` | screen colour: 0 neutral, 2 shaky hologram, 3 night vision, 4 old photo, 5 brown, 6 nuclear, 7 bright, 8 desaturated, 9 psychedelic | `power tint 4`, `power tint 0` |
-| 13 | shadow `[place]` | a shadow on the ground. The graph doesn't name its types; try 1-9 | `power shadow 1` |
+| 13 | shadow `[place]` | a shadow on the ground. Its types have no names; try 1-9 | `power shadow 1` |
 | 14 | present `[place]` | any number: a present that opens when a deer comes close | `power present at 1` |
 | 15 | lightning `[place]` | 1 blue, 2 stylized, 3-9 other kinds | `power lightning 1` |
-| 16 | avatar | does nothing (empty in the shipped game) | |
+| 16 | avatar | does nothing in the 3.41 client | |
 | 17 | apparition `[place]` | 1 girl, 2 idol, 3 small grave, 4 goldfish, 5 rainbow, 6 poppies, 7 bed grave, 8 ruin, 9 big dandelion, 10 fog grid, 11 candles | `power apparition 4` |
 | 18 | apparition2 `[place]` | same set as apparition, shifted by 9: 1 fog grid, 2 candles | `power apparition2 2` |
 | 19 | sound `[place]` | 1 Tarzan, 2 tiger, 3 wolf, 4 church bell, 5 ship horn, 6 wind | `power sound 4` |
@@ -69,12 +68,12 @@ powers (lightning, presents, sounds, ...) only happen for the players who are on
 
 ## God sphere and twin gods
 
-These two are built around the authors themselves. In the original game, the twin gods were the two developers. When
+These two are built around the authors themselves. When
 `twingods` is on, two god figures fly along with the last two authors who used a power. The god sphere is drawn 1.5 m
 above the first of them, halfway towards the second. When no author has acted yet, the gods stand at their statues
 in the forest.
 
-The game only knows where an author is if it has a deer. So for these two powers, tef-server shows **two author deer**
+The game only knows where an author is if it has a deer. So for these two powers, Deermuda shows **two author deer**
 side by side at the spawn point (player slots 61 and 62, which no player gets):
 - `power godsphere 3`: the deer appear, and about 5 seconds later (time for every game to load them) the server acts
   once through slot 61 and then fires the sphere through slot 62. The sphere shows up just above the deer. They leave
@@ -83,7 +82,7 @@ side by side at the spawn point (player slots 61 and 62, which no player gets):
   Players who join while it is on see the gods too.
 - **The spawn point** is where the most recently joined player first appeared. The game has no fixed spawn: it puts a
   returning player back where they last quit, and only a first-ever start picks a random spot. To fix the place
-  instead, set `[author] spawn = [x, y, z]` in `tef.toml`. `power status` shows the current spot.
+  instead, set `[author] spawn = [x, y, z]` in `deermuda.toml`. `power status` shows the current spot.
 - The author deer copy the look (and standing/moving state) of a connected player, and show no symbol.
 - `as <slot>` still works for these two (no author deer then): the gods follow that player and the server's author.
 
@@ -106,7 +105,7 @@ This is new and **not yet seen in game**.
 
 Each client loops over every player slot and reads that slot's row of the network table `Author Data`.
 - **Author Power Request val**: which power (the number in the table above; 0 = not an author, 0.25 = an idle
-  author). The game's Call Selected runs child `trunc(value) + 2`.
+  author). The client runs power `trunc(value)`.
 - **Author Power Data val**: the value. **Author Power Data matrix**: the place. **Author Power Data text**: the
   news text.
 

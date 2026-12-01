@@ -1,0 +1,51 @@
+# deermuda configuration inside the container (copied to /etc/deermuda/deermuda.toml). Paths refer to the container.
+# Override the address in server_ip.txt with the DEERMUDA_SERVER_IP environment variable (compose.yaml).
+
+[server]
+session_name = "Deermuda"
+host_player_name = "deermuda"
+dump = false
+dump_messages = false
+# empty = log to stdout only (Docker keeps and rotates it: `docker logs deermuda`)
+log_file = ""
+
+[udp]
+bind = "0.0.0.0"
+port = 25857
+# Players come from anywhere. Docker's default port publishing keeps their real address (needed for the
+# per-address limits); check `docker logs` shows real client IPs and not only 172.x.x.x.
+allow_lan = true
+# game sessions from one address (several players behind one home router share an address)
+max_per_ip = 8
+
+[http]
+enabled = true
+bind = "0.0.0.0:8080"
+# Optional: startup files for patched clients with "local copies" off (the Client Patcher's `export-serve`
+# command). Clients with local copies (the default) only use the login endpoints.
+# Those files are the game's, not Deermuda's: don't serve them publicly unless you may share them.
+root = "/data/serve"
+server_ip = ""
+# Behind a reverse proxy (nginx): the proxy's address as deermuda sees it, so X-Forwarded-For is believed from it
+# (and only from it). Usually set with the DEERMUDA_TRUSTED_PROXIES environment variable instead (docs/DOCKER.md).
+# Single addresses, or private networks such as a Docker network ("172.18.0.0/16"); public networks are refused.
+trusted_proxies = []
+
+[q3d]
+player_control_updates = true
+time_offset = 0.0
+slots = 63
+
+[accounts]
+enabled = true
+db = "/data/deermuda-accounts.sqlite"
+# Anyone who can reach the server may create an account by logging in with a new name (limited per address
+# and per hour). Set false to only allow accounts made with `account add` in the console.
+auto_register = true
+
+[game]
+# Only engine/network/Common/networkValues.cgr is read: copy that one file from your game install to
+# docker-data/game/engine/network/Common/networkValues.cgr (no other game files are needed).
+dir = "/data/game"
+# Refuse to start without it: it is what lets the server check which player may write which variable.
+require_tables = true

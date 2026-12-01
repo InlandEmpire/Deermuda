@@ -1,0 +1,59 @@
+# deermuda configuration. Copy to deermuda.toml (all keys optional; these are the defaults).
+
+[server]
+session_name = "Deermuda"
+host_player_name = "deermuda"
+# Log every datagram and Quest3D message, decoded (same as --dump).
+dump = false
+
+[udp]
+# DirectPlay sends to the machine's LAN address even when server_ip.txt says 127.0.0.1, so the game port has to
+# listen on all interfaces. With allow_lan = false only datagrams from this machine are accepted.
+bind = "0.0.0.0"
+port = 25857
+allow_lan = false
+
+# Game sessions from one IP address at most (players behind one router share an address).
+max_per_ip = 8
+
+[http]
+enabled = true
+# Login for clients patched with Deermuda-Client-Patcher. Must be port 80 (the game can't log in on host:port).
+bind = "127.0.0.1:80"
+# Optional static files (only for patched clients with "local copies" off; the Client Patcher's export-serve
+# command fills it). Keep third-party files off public servers (README, "Third-party content").
+root = "serve"
+
+# Reverse proxies (e.g. nginx) whose X-Forwarded-For names the real client; only these are believed.
+# Single addresses ("127.0.0.1"), or private networks ("172.18.0.0/16"); public networks are refused.
+trusted_proxies = []
+
+[q3d]
+# Send item-ownership info to late joiners.
+player_control_updates = true
+# Seconds added to the server clock that is broadcast every 0.5 s.
+time_offset = 0.0
+# Player slots announced to every client. A client only learns about players in slots below this number that
+# it was told about when it joined, so keep it at least as large as the most players you expect (max 122).
+slots = 63
+
+[accounts]
+# Log in: register/logingetdata.php + saveplayerdata.php, backed by this SQLite file.
+enabled = true
+db = "deermuda-accounts.sqlite"
+# Logging in with a name that doesn't exist yet creates it (random symbol). Set false to use only accounts
+# made with `deermuda account add`.
+auto_register = true
+
+[game]
+# Read-only: the server reads the network variable table from engine\network\Common\networkValues.cgr.
+dir = 'C:\Program Files (x86)\Tale of Tales\The Endless Forest 3'
+
+# Refuse to start without networkValues.cgr (needed to check client writes). Set true on public servers.
+require_tables = false
+
+[author]
+# Where the two author deer stand while the twin gods or the god sphere are in use: [x, y, z]. When unset, the
+# server uses the spot where the most recently joined player first appeared (the game puts a returning player
+# back where they last quit, so that is `where players log in`).
+# spawn = [150.0, 0.0, -60.0]

@@ -1,6 +1,6 @@
 """Turn a local pktmon `etl2txt --hex` capture of the game into a sanitized test fixture.
 
-usage: python -I tools/make_fixtures.py captures/<capture>.txt crates/tef-proto/tests/fixtures/game_session.txt
+usage: python -I tools/make_fixtures.py captures/<capture>.txt crates/deermuda-proto/tests/fixtures/game_session.txt
 
 Keeps only the game's UDP flow (client port 2302 <-> server port 25857), one line per datagram:
     C>S <hex>     or     S>C <hex>
