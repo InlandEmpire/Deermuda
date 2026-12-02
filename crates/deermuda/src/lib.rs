@@ -4,13 +4,15 @@
 //! * [`dplay`]: DirectPlay 8 host (sessions, reliability, connect-info exchange).
 //! * [`q3d_server`]: the shared-variable relay the client's networking talks to.
 //! * [`server`]: both glued together, sans-IO.
-//! * [`http`]: web login and the plain-HTTP startup files.
+//! * [`http`]: web login, only over Deermuda-Client-Launcher's encrypted connection.
+//! * [`tls`]: the server's own key for that encrypted connection.
 //! * [`run`]: sockets + event loop.
 //! * [`guard`]: abuse limits for the internet-facing side.
 
 #![forbid(unsafe_code)]
 
 pub mod guard;
+pub mod tls;
 pub mod config;
 pub mod dplay;
 pub mod http;

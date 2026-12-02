@@ -2,21 +2,26 @@
 
 One-time:
 1. Build: `cargo build -p deermuda --release`
-2. Patch the game with [Deermuda-Client-Patcher](https://github.com/InlandEmpire/Deermuda-Client-Patcher), server
-   address `127.0.0.1` (or this PC's LAN address for players on your network).
+2. Get [Deermuda-Client-Launcher](https://github.com/InlandEmpire/Deermuda-Client-Launcher) (formerly
+   Deermuda-Client-Patcher).
 
 Each play session:
 1. PowerShell in the project folder: `.\target\release\deermuda.exe --dump`
-   - HTTP on 127.0.0.1:80, DirectPlay on UDP 25857 (all interfaces, but only this machine's packets are accepted).
+   - Login on 127.0.0.1:80, only through the launcher (TLS; a game the launcher didn't start is told to log in with
+     it), DirectPlay on UDP 25857 (all interfaces, but only this machine's packets are accepted).
+   - The first start makes the server's key (`deermuda-tls.key`) and logs its fingerprint; `deermuda fingerprint`
+     prints it again. Keep the file: launchers remember the key.
    - If Windows Firewall asks about Deermuda: local play works whichever you choose; allow "Private" only if you
      want LAN players later (`--allow-lan`).
-2. Start the game (`ForestViewer.exe` or the screensaver) and **Connect** (guest) or **Log in**.
+2. In the launcher, enter the server address `127.0.0.1` (or this PC's LAN address for players on your network), log
+   in, trust the key, and press **Play**. The game starts logged in. (Without the launcher: start the game and
+   **Connect** as a guest.)
    - Accounts live in `deermuda-accounts.sqlite`. By default the first login with a new name creates the account with a
      random symbol (`[accounts] auto_register`). Manage them with
      `.\target\release\deermuda.exe account list | add <name> <pass> [symbol] | passwd | set | del`.
    - Symbols (pictograms) are unique per account and made of one character from each group `A-O`, `P-Z`/`a-d`,
      `e-s`, `t-z`/`0-7` (e.g. `AQet`), optionally with the glyph set `2`, `3` or `4` in front (`2AQet`). Players
-     can choose theirs with Deermuda-Client-Patcher's "Set symbol" (account name and password); turn that off
+     can choose theirs with Deermuda-Client-Launcher's "Set symbol"; turn that off
      with `[accounts] custom_symbols = false`.
    - The server reads the login variable table from the game's `engine\network\Common\networkValues.cgr`
      (read-only; `[game] dir` if the game is installed elsewhere). Without it logins stay guests.
@@ -37,7 +42,8 @@ Type into the server's window while it runs:
   client has registered (a client ignores values it has not registered). The server's author uses two reserved slots
   (the last two of `[q3d] slots`), which players never get; for the twin gods and the god sphere they appear as deer
   at the spawn point (`[author] spawn` in deermuda.toml to fix the place). Every power and its values: [POWERS.md](POWERS.md).
-- `account list | add | passwd | set | admin <name> on|off | del` - same as the offline CLI
+- `account list | add | passwd | logout | set | admin <name> on|off | del` - same as the offline CLI (`logout` ends
+  the account's launcher logins; `passwd` does too)
 - `shutdown`
 Admin status can only be granted here or with the CLI (`deermuda account admin <name> on`), never from the game
 or the web endpoints. It is shown in `who` and logged at login; in-game powers for admins are not wired up yet.

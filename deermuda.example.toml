@@ -18,13 +18,12 @@ max_per_ip = 8
 
 [http]
 enabled = true
-# Login for clients patched with Deermuda-Client-Patcher (the only thing served over HTTP). Must be port 80 (the
-# game can't log in on host:port).
+# Login, only through Deermuda-Client-Launcher's encrypted connection (TLS 1.3; the only thing served). Any port
+# works; with another port than 80, players enter host:port in the launcher.
 bind = "127.0.0.1:80"
-
-# Reverse proxies (e.g. nginx) whose X-Forwarded-For names the real client; only these are believed.
-# Single addresses ("127.0.0.1"), or private networks ("172.18.0.0/16"); public networks are refused.
-trusted_proxies = []
+# The server's own key for the encrypted connection, made on first start. Keep it (and back it up): players' launchers remember its
+# fingerprint, and a new key makes them warn that the server changed. `deermuda fingerprint` prints it.
+tls_key = "deermuda-tls.key"
 
 [q3d]
 # Send item-ownership info to late joiners.
@@ -42,8 +41,8 @@ db = "deermuda-accounts.sqlite"
 # Logging in with a name that doesn't exist yet creates it (random symbol). Set false to use only accounts
 # made with `deermuda account add`.
 auto_register = true
-# Players may choose their own symbol (pictogram) with Deermuda-Client-Patcher's "Set symbol", using their account
-# name and password. Set false to keep the symbols the server hands out (the patcher then says so).
+# Players may choose their own symbol (pictogram) with Deermuda-Client-Launcher's "Set symbol". Set false to keep
+# the symbols the server hands out (the launcher then says so).
 custom_symbols = true
 
 [game]

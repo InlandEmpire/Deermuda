@@ -5,6 +5,7 @@ use tracing_subscriber::EnvFilter;
 
 const USAGE: &str = "deermuda [--config deermuda.toml] [--dump] [--allow-lan] [--udp-port N] [--http-bind ADDR] [--no-http]
        deermuda account ...   (manage login accounts; `deermuda account` for help)
+       deermuda fingerprint [--config deermuda.toml]   (the TLS key's fingerprint, for players to compare)
 
 Deermuda: a multiplayer server compatible with The Endless Forest 3.
   --config FILE    TOML config (default: deermuda.toml if present)
@@ -49,10 +50,49 @@ fn account_cmd(args: Vec<String>) -> i32 {
         }
     }
 }
+/// `deermuda fingerprint`: prints the fingerprint of the TLS key (making the key if there is none yet).
+fn fingerprint_cmd(args: &[String]) -> i32 {
+    let path = match args {
+        [] => PathBuf::from("deermuda.toml"),
+        [flag, p] if flag == "--config" => PathBuf::from(p),
+        _ => {
+            eprintln!("usage: deermuda fingerprint [--config deermuda.toml]");
+            return 2;
+        }
+    };
+    let cfg = if path.is_file() {
+        match Config::load(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("{e}");
+                return 2;
+            }
+        }
+    } else {
+        Config::default()
+    };
+    match deermuda::tls::load_or_create(&cfg.http.tls_key) {
+        Ok((id, created)) => {
+            println!("{}", id.fingerprint);
+            if created {
+                eprintln!("(new key made in {})", cfg.http.tls_key.display());
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 fn main() {
     let all: Vec<String> = std::env::args().skip(1).collect();
     if all.first().map(|s| s.as_str()) == Some("account") {
         std::process::exit(account_cmd(all[1..].to_vec()));
+    }
+    if all.first().map(|s| s.as_str()) == Some("fingerprint") {
+        std::process::exit(fingerprint_cmd(&all[1..]));
     }
     let mut args = std::env::args().skip(1);
     let mut cfg_path: Option<PathBuf> = None;
@@ -108,17 +148,24 @@ fn main() {
         }
     }
     // Environment overrides (handy for containers)
-    // comma-separated reverse proxy addresses (e.g. nginx in front of a container)
-    if let Ok(list) = std::env::var("DEERMUDA_TRUSTED_PROXIES") {
-        cfg.http.trusted_proxies = list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    for (var, why) in [
+        ("DEERMUDA_TRUSTED_PROXIES", "0.6.0 has no reverse-proxy support"),
+        ("DEERMUDA_PLAIN_LOGIN", "since 0.6.0 logins only go through Deermuda-Client-Launcher, always encrypted"),
+    ] {
+        if std::env::var_os(var).is_some() {
+            eprintln!("{var} is no longer used ({why}); remove it");
+            std::process::exit(2);
+        }
     }
-    // players choosing their own symbol: true/false (also 1/0, on/off, yes/no)
-    if let Ok(v) = std::env::var("DEERMUDA_CUSTOM_SYMBOLS") {
-        match deermuda::config::parse_switch(&v) {
-            Some(b) => cfg.accounts.custom_symbols = b,
-            None => {
-                eprintln!("DEERMUDA_CUSTOM_SYMBOLS={v:?}: use true or false");
-                std::process::exit(2);
+    // on/off switches: true/false (also 1/0, on/off, yes/no)
+    for (var, slot) in [("DEERMUDA_CUSTOM_SYMBOLS", &mut cfg.accounts.custom_symbols)] {
+        if let Ok(v) = std::env::var(var) {
+            match deermuda::config::parse_switch(&v) {
+                Some(b) => *slot = b,
+                None => {
+                    eprintln!("{var}={v:?}: use true or false");
+                    std::process::exit(2);
+                }
             }
         }
     }

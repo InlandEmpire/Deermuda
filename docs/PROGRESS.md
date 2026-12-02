@@ -103,15 +103,28 @@ Guessed / unknown: see docs/PROTOCOL.md section 5 (login PHP formats, game-level
   unchanged, taken, invalid, wrong login, switched off, server down). **Not yet seen in game:** whether every
   symbol in the ranges draws, and the glyph sets 2-4.
 
+## Session 8 (2026-12-02): encrypted login (0.6.0)
+- The game can only speak plain HTTP (no TLS at all), so the server alone can't protect its login.
+  Deermuda-Client-Launcher (the renamed patcher) carries it: the game logs in at a bridge on a loopback address of
+  the player's PC, and the launcher forwards the requests over TLS 1.3 with a session token in place of the password.
+- Server: logins only over TLS (plain HTTP on the same port only says to use the launcher); a self-made Ed25519 key
+  sent as a bare public key (RFC 7250), pinned by the launcher on first use (`deermuda fingerprint`);
+  `/deermuda/session` (log in, check) and `/deermuda/logout`; tokens hashed, TLS-only, 30 days unused, 10 per
+  account; `account logout`. No plain-HTTP login at all (nobody used the older patcher outside testing).
+- The launcher fills the game's own saved login (account name only, never the password) and its automatic login, so
+  the game logs in by itself.
+- Reverse-proxy support and every nginx setup removed: with the launcher, any login port works.
+
 ## Next
-1. Check the new symbols in game (a few per position range, and `2...`/`3...`/`4...`).
-2. Try `power` commands in game (which values look right per power); emotes/actions/spells between two clients.
-3. Admin players as authors (e.g. Twin Gods around an admin's deer: `power twingods <slot> as <slot>`).
-4. Ename soul events: decide/implement server behaviour (Message from Server 2/3, souls counters).
-5. Try the other container setups: Docker Engine with Compose, the Quadlet service unit, behind nginx.
-6. A bot client for tests: it needs the item GUIDs of one player slot, now known from `networkValues.cgr`.
-7. Tickets/festivals, other server-owned variables (Message from Server, Graves/Stones Configuration, Author Data).
-8. (done) First real-client run; Docker/Podman image built and run; multiplayer over the internet.
+1. Check the launcher's Play in game (automatic login through the bridge).
+2. Check the new symbols in game (a few per position range, and `2...`/`3...`/`4...`).
+3. Try `power` commands in game (which values look right per power); emotes/actions/spells between two clients.
+4. Admin players as authors (e.g. Twin Gods around an admin's deer: `power twingods <slot> as <slot>`).
+5. Ename soul events: decide/implement server behaviour (Message from Server 2/3, souls counters).
+6. Try the other container setups: Docker Engine with Compose, the Quadlet service unit.
+7. A bot client for tests: it needs the item GUIDs of one player slot, now known from `networkValues.cgr`.
+8. Tickets/festivals, other server-owned variables (Message from Server, Graves/Stones Configuration, Author Data).
+9. (done) First real-client run; Docker/Podman image built and run; multiplayer over the internet.
 
 ## History
 - Session 1: recon (HTTP bootstrap, UDP flow), deermuda-capture stub, pktmon capture. Stub run with 404s: client stalled

@@ -8,7 +8,8 @@ use crate::server::Server;
 
 pub const ACCOUNT_HELP: &str = "account list
 account add <name> <password> [symbol]      symbol: A-O, P-Z/a-d, e-s, t-z/0-7 (e.g. AQet), optionally glyph set 2-4 first (2AQet); random if omitted
-account passwd <name> <password>
+account passwd <name> <password>              also logs the account out of every launcher
+account logout <name>                         log the account out of every launcher (e.g. a lost PC)
 account set <name> <symbol|age|spells|ticket> <value>
 account admin <name> <on|off>
 account del <name>";
@@ -42,7 +43,11 @@ pub fn account(a: &Accounts, args: &[&str]) -> Result<String, String> {
         }
         ["add", name, pass] => a.create(name, pass, None).map(|x| format!("created {} with symbol {}", x.name, x.symbol)),
         ["add", name, pass, sym] => a.create(name, pass, Some(sym)).map(|x| format!("created {} with symbol {}", x.name, x.symbol)),
-        ["passwd", name, pass] => found(a.set_password(name, pass).map_err(e)?, "password changed"),
+        ["passwd", name, pass] => found(a.set_password(name, pass).map_err(e)?, "password changed; every launcher logged out"),
+        ["logout", name] => {
+            a.get(name).map_err(e)?.ok_or("no such account")?;
+            Ok(format!("{} launcher session(s) ended", a.close_sessions(name).map_err(e)?))
+        }
         ["set", name, field, value] => found(a.set_field(name, field, value)?, &format!("{field} updated")),
         ["admin", name, flag] => {
             let on = match flag.to_ascii_lowercase().as_str() {
@@ -264,5 +269,9 @@ mod tests {
         assert!(account(&a, &["admin", "nobody", "on"]).is_err());
         assert!(account(&a, &["admin", "deer", "maybe"]).is_err());
         assert!(account(&a, &[]).is_err());
+        assert!(matches!(a.open_session("Deer", "pw", false), crate::accounts::Session::Opened { .. }));
+        assert_eq!(account(&a, &["logout", "deer"]).unwrap(), "1 launcher session(s) ended");
+        assert_eq!(a.session_count("Deer"), 0);
+        assert!(account(&a, &["logout", "nobody"]).is_err());
     }
 }

@@ -8,7 +8,7 @@ covers what the server protects against, what it cannot, and how it was checked.
 | Port | Protocol | What answers | Who uses it |
 |---|---|---|---|
 | UDP 25857 | DirectPlay 8 (the game's own protocol) | the game session | every player, all game traffic |
-| TCP 80 (8080 in the container) | plain HTTP | login, spell saving | each login (a few requests) |
+| TCP 80 (8080 in the container; any port) | TLS 1.3 (plain HTTP on the same port only says to log in with the launcher) | login, spell saving, the launcher's forms | each login (a few requests) |
 
 There is no web page, no admin API and no remote console. Admin rights and author powers exist only in the server
 console (stdin; `docker attach`).
@@ -51,17 +51,18 @@ console (stdin; `docker attach`).
   - a request head must arrive completely within 20 s, and may be at most 16 KB;
   - responses must be sent within 30 s;
   - at most 100 requests per connection.
-- **Behind a reverse proxy:** `X-Forwarded-For` / `X-Real-IP` are only believed from addresses in
-  `[http] trusted_proxies` (or `DEERMUDA_TRUSTED_PROXIES`). The rightmost entry is used, the one the proxy added, so
-  a client can't pick its own address. A whole network may be trusted (for nginx in a Docker container, whose address
-  changes), but only a private one (10.x, 172.16–31.x, 192.168.x, 127.x, fc00::/7). The server refuses to start
-  with a public network or `0.0.0.0/0`. Everyone else's headers are ignored.
-- **Methods and paths:** GET and HEAD for the login and spell-saving endpoints, POST only for
-  `/deermuda/symbol` (below). No files are served; every other path is a 404.
+- **Client addresses** are always the connection's own. `X-Forwarded-For` and similar headers are ignored, so a
+  client can't pick the address the limits count against (there is no reverse-proxy support).
+- **Methods and paths:** over TLS, GET and HEAD for the login and spell-saving endpoints, POST only for the
+  launcher's `/deermuda/session`, `/deermuda/logout` and `/deermuda/symbol` (below). Without TLS, all of them are
+  refused (see [No plain logins](#encrypted-login-deermuda-client-launcher)). No files are served; every other path
+  is a 404.
 - **Request bodies:** at most 1 KB, and they must arrive within the same 20 s as the head. Chunked bodies,
   conflicting or malformed lengths are refused and the connection is closed.
-- **Players choosing their symbol** (`/deermuda/symbol`, Deermuda-Client-Patcher's "Set symbol"):
-  - needs the account's password, checked like a login; failed tries count toward the same lockout;
+- **Players choosing their symbol** (`/deermuda/symbol`, Deermuda-Client-Launcher's "Set symbol"):
+  - needs the account's password or launcher token, checked like a login; failed tries count toward the same
+    lockout;
+  - only over the encrypted connection;
   - never creates an account, and gives the same answer for an unknown name as for a wrong password;
   - accepts only symbols the game can draw, and only if no other account has that symbol;
   - can be switched off (`[accounts] custom_symbols = false` or `DEERMUDA_CUSTOM_SYMBOLS=false`);
@@ -78,9 +79,36 @@ console (stdin; `docker attach`).
   test vectors, and compared in constant time. Hashes from 0.1/0.2 (a single salted SHA-256) are upgraded on the next
   successful login.
 - **Logging:**
-  - passwords are never logged (`pass=***`); a test checks the log of a real run;
+  - passwords and launcher tokens are never logged (`pass=***`, form bodies never); a test checks the log of a real
+    run;
   - names, hosts and paths are escaped, so nobody can forge log lines;
   - repeated rejections are logged at most occasionally, not once per packet.
+
+### Encrypted login (Deermuda-Client-Launcher)
+The 2012 game can only speak plain HTTP, so it can't encrypt its login itself. Deermuda-Client-Launcher does it for
+the game:
+- **The connection:** TLS 1.3 only, on the login port. The server's identity is a key it
+  makes itself (Ed25519, `[http] tls_key`, file readable only by the server's user), sent as a bare public key
+  (RFC 7250), not a certificate. There is no certificate authority to trust, and nothing to buy or renew.
+- **Who the server is:** the launcher shows the key's fingerprint (`SHA256:...`) on the first connection and asks
+  the player to trust it, then refuses any other key for that address (pinning). An attacker in the path would have
+  to be there on the very first connection, and the player can compare the fingerprint with one the operator
+  publishes (`deermuda fingerprint`).
+- **Passwords:** the launcher sends the password once, over TLS, to `/deermuda/session`, and gets back a session
+  token (`dmt_` + 192 random bits). Only the token is kept on the player's PC, encrypted for their Windows user
+  (DPAPI). The game itself never sees the password or the token: its saved login holds only the account name.
+- **The bridge:** the launcher listens on a loopback address of the player's PC only (`127.0.0.77`, port 80) while
+  the game runs, and the patched game logs in there. The launcher forwards only the game's login and spell-saving
+  requests, over TLS, with the token in place of the password. Other programs on the same PC could use the bridge
+  while it runs, as the player; programs on other machines can't reach it.
+- **Tokens on the server:** stored as SHA-256 hashes, so a copy of the database doesn't give working logins. A token
+  is only accepted over TLS, never over plain HTTP; it never registers an account; it ends after 30 days unused, on
+  logout, when the password changes, with `account logout <name>`, and when the account is deleted. An account keeps
+  at most 10 (one per PC), the oldest unused ones are dropped.
+- **No plain logins:** a login or spell save that arrives without TLS (a game the launcher didn't start) is refused
+  without looking at the password, and doesn't count as a failed try. So a password sent in plain text never logs
+  anyone in, and an eavesdropper can't use the server to find out whether it was right. The game shows the player
+  "Log in with Deermuda-Client-Launcher."
 
 ### Container
 The container:
@@ -95,9 +123,11 @@ The server refuses to start without the game's variable table, because without i
 checked.
 
 ## What it cannot protect
-- **Passwords cross the internet in plain text.** The game sends them in HTTP URLs, and the 2012 client has no
-  TLS. Anyone on the path (shared Wi-Fi, the ISP) can read them. **Tell players to use a password they use nowhere
-  else.** Nothing on the server can fix this: the client would have to change.
+- **A password typed into a game the launcher didn't start.** The 2012 client has no TLS: it sends the password in
+  an HTTP URL, readable by anyone on the path (shared Wi-Fi, the ISP), before the server refuses it. The server
+  never accepts it, but it has crossed the network. Players should only log in through the launcher.
+- **The player's PC.** Anyone who controls a player's Windows account can use the launcher's saved login (as they
+  could use a saved browser login). `account logout <name>` or a password change ends it.
 - **Game traffic is not encrypted or signed** (DirectPlay 8). An attacker on the network path could read it, or
   inject packets into a session. Attackers elsewhere on the internet can't, because they don't see the session.
 - **Players control their own deer.** A modified client can move its own deer anywhere and play any animation;
@@ -112,7 +142,13 @@ checked.
   - the budgets;
   - enum and CONNECT floods from spoofed addresses, and random-datagram fuzzing;
   - login and registration throttles, and token expiry;
-  - PBKDF2 test vectors and the legacy-hash upgrade.
+  - PBKDF2 test vectors and the legacy-hash upgrade;
+  - launcher sessions: tokens only over TLS, never registering, ending on logout, password change and age;
+  - a real TLS client against the server: the pinned key is accepted, a wrong pin and a client that wants a
+    certificate authority are refused, and plain HTTP on the same port logs nobody in (password or token);
+  - logins without TLS: refused without checking, no account created, no symbol published, no lockout.
+- Deermuda-Client-Launcher's own tests, and a run of its bridge against a local server, with requests made the way
+  the game makes them (see its repository).
 - `tools/dptest/e2e.ps1`: two clients on the real Windows DirectPlay stack (`dpnet.dll`) still connect, exchange
   data and close cleanly with all limits active.
 - A local run with the Docker configuration (other ports): refuses to start without the table; registration, login

@@ -30,7 +30,7 @@ pub struct AccountsCfg {
     pub db: PathBuf,
     /// A login with an unknown name creates the account (with a random symbol).
     pub auto_register: bool,
-    /// Players may choose their own symbol (Deermuda-Client-Patcher's "Set symbol", with their password).
+    /// Players may choose their own symbol (Deermuda-Client-Launcher's "Set symbol").
     pub custom_symbols: bool,
 }
 
@@ -87,9 +87,9 @@ pub struct UdpCfg {
 pub struct HttpCfg {
     pub enabled: bool,
     pub bind: String,
-    /// Reverse proxies (e.g. nginx) whose `X-Forwarded-For` / `X-Real-IP` header names the real client. Only
-    /// connections from these addresses are believed; everyone else's headers are ignored.
-    pub trusted_proxies: Vec<String>,
+    /// The server's key for Deermuda-Client-Launcher's encrypted connection (TLS 1.3, the only way to log in). Made
+    /// on first start; keep it: players' launchers remember it.
+    pub tls_key: PathBuf,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -118,7 +118,7 @@ impl Default for UdpCfg {
 }
 impl Default for HttpCfg {
     fn default() -> Self {
-        HttpCfg { enabled: true, bind: "127.0.0.1:80".into(), trusted_proxies: Vec::new() }
+        HttpCfg { enabled: true, bind: "127.0.0.1:80".into(), tls_key: PathBuf::from("deermuda-tls.key") }
     }
 }
 impl Default for Q3dCfg {
@@ -158,6 +158,13 @@ mod tests {
         assert_eq!((d.http.bind.as_str(), d.udp.allow_lan, d.game.dir.to_str().unwrap()), ("0.0.0.0:8080", true, "/data/game"));
         assert!(d.game.require_tables && d.server.log_file.is_empty());
         assert!(c.accounts.custom_symbols && d.accounts.custom_symbols);
+        assert_eq!((c.http.tls_key.to_str().unwrap(), d.http.tls_key.to_str().unwrap()), ("deermuda-tls.key", "/data/deermuda-tls.key"));
+        // removed in 0.6.0 (no reverse-proxy support; logins only through the launcher, always encrypted): an old
+        // config names the line to remove instead of being half-applied
+        for old in ["[http]\ntrusted_proxies = [\"127.0.0.1\"]", "[http]\ntls = false", "[accounts]\nplain_login = true"] {
+            let key = old.split('\n').nth(1).unwrap().split(' ').next().unwrap();
+            assert!(toml::from_str::<Config>(old).unwrap_err().to_string().contains(key), "{old}");
+        }
         let off: Config = toml::from_str("[accounts]\ncustom_symbols = false").unwrap();
         assert!(!off.accounts.custom_symbols && off.accounts.auto_register);
         assert_eq!(["TRUE", " 1", "on", "Yes"].map(parse_switch), [Some(true); 4]);

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.6.0 (early)
+- **Encrypted login for Deermuda-Client-Launcher** (the renamed Deermuda-Client-Patcher). The game can only send its
+  login over plain HTTP, so the launcher carries it: the game logs in at a bridge on the player's own PC, and the
+  launcher forwards the requests to the server over TLS 1.3, with a session token in place of the password.
+  - **Logins only through the launcher.** The game's own plain-HTTP login is gone: a login or spell save without
+    TLS is refused without looking at the password (and counts as no failed try), and the game shows "Log in with
+    Deermuda-Client-Launcher." Clients set up by Deermuda-Client-Patcher 0.4.0 and earlier can't log in any more.
+  - TLS comes in on the login port (plain HTTP there only gives that answer, and the 404 `tools/check-server.ps1`
+    looks for). Any port works; with another one than 80, players enter `host:port` in the launcher.
+  - The server makes its own key on first start (`[http] tls_key`, default `deermuda-tls.key`; in the container
+    `/data/deermuda-tls.key`). No certificate: the launcher shows the key's fingerprint on first connection and
+    remembers it. The startup log and `deermuda fingerprint` print it, for you to publish. Back the key up.
+  - `POST /deermuda/session` (log in, or check a session) and `POST /deermuda/logout`, over TLS only. Tokens are
+    stored hashed, only accepted over TLS, never register accounts, and end after 30 days unused, on logout, on a
+    password change, with the new console command `account logout <name>`, or when the account is deleted. At most
+    10 per account.
+  - `POST /deermuda/symbol` ("Set symbol") only over TLS, with the password or the launcher's token.
+- **Removed: reverse-proxy support and every nginx setup.** `[http] trusted_proxies` is gone (a config that still has
+  it is refused with a message: remove the line), and so is `DEERMUDA_TRUSTED_PROXIES` (the server stops with a
+  message while it is set). Forwarding headers are ignored. If you ran Deermuda behind nginx: publish its login port
+  directly (80, or any port, see DOCKER.md "Another login port") and remove the nginx block.
+- Logs say whether a request came over `TLS` or `HTTP`; a refused plain-HTTP login is logged as such.
+- `tools/check-server.ps1`: no nginx mode; another login port is fine.
+- Docs: DOCKER.md (the server's key, another login port), SECURITY.md (encrypted login), PROTOCOL.md (Deermuda's
+  endpoints and TLS), README and SETUP for the launcher.
+
 ## 0.5.0 (early)
 - Symbols (pictograms) follow the characters the game can draw: one character from each group, `A-O`, `P-Z`/`a-d`,
   `e-s`, `t-z`/`0-7` (e.g. `AQet`), optionally with the glyph set `2`, `3` or `4` in front (`2AQet`; without it,

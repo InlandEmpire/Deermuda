@@ -1,36 +1,53 @@
-//! Plain-HTTP side: the login and spell-saving endpoints a patched client calls, and Deermuda's own
-//! [`SYMBOL_PATH`], where Deermuda-Client-Patcher lets a player choose their symbol. Nothing else is served (patched
-//! clients keep their startup files locally). GET/HEAD for the game's endpoints, POST (small form bodies) for the
-//! symbol, keep-alive (the client reuses connections).
+//! The web side, on one TCP port, in two forms told apart by the first byte of a connection:
+//! - TLS 1.3 ([`crate::tls`]): Deermuda-Client-Launcher's encrypted connection, the only way to log in. Its bridge
+//!   carries the game's login and spell-saving requests over it (with a session token instead of the password), and
+//!   the launcher's own endpoints live here: [`SESSION_PATH`] (log in), [`LOGOUT_PATH`], [`SYMBOL_PATH`] (choose
+//!   your symbol).
+//! - plain HTTP: what a game that wasn't started by the launcher sends. Its login and spell saving are refused
+//!   without looking at the password; the game shows [`PLAIN_REFUSED`].
+//!
+//! Nothing else is served (patched clients keep their startup files locally). GET/HEAD for the game's endpoints,
+//! POST (small form bodies) for the launcher's, keep-alive (the client reuses connections).
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
 
-use crate::accounts::{Accounts, Login, SetSymbol};
+use crate::accounts::{Accounts, Login, Session, SetSymbol};
 use crate::guard::{LoginTokens, Throttle};
 use deermuda_interop::{login, symbol, web};
 
-/// Whole request head must arrive within this (stops clients that trickle bytes to hold connections).
+/// Whole request head must arrive within this (stops clients that trickle bytes to hold connections). The TLS
+/// handshake gets the same time.
 const HEAD_DEADLINE: Duration = Duration::from_secs(20);
 /// Sending one response may take at most this long.
 const WRITE_DEADLINE: Duration = Duration::from_secs(30);
 /// Requests on one keep-alive connection.
 const MAX_REQUESTS: usize = 100;
 const MAX_HEAD: usize = 16 * 1024;
-/// Request bodies (only the symbol form has one: name, password, symbol).
+/// Request bodies (only the launcher's forms have one: name, password or token, symbol).
 const MAX_BODY: usize = 1024;
 
-/// Deermuda's own endpoint (not the game's): `POST` a form `name=..&pass=..&symbol=..` to choose your symbol.
-/// Answers `text/plain` meant for the player; the HTTP status says what happened (200 changed or unchanged, 400
-/// not a drawable symbol, 403 wrong login or switched off, 409 taken, 429 locked out for failed logins).
+/// Deermuda's own endpoints (not the game's), for the launcher. `POST` form bodies, `text/plain` answers; the HTTP
+/// status says what happened.
+///
+/// Log in: `name`, `pass` -> 200 `token=..\nname=..\nsymbol=..\n` (403 wrong login, 429 locked out). Only over TLS.
+/// Check a session: `name`, `token` -> 200 the same lines with the same token, 403 when it has ended.
+pub const SESSION_PATH: &str = "/deermuda/session";
+/// Log out: `name`, `token` -> 200. Only over TLS.
+pub const LOGOUT_PATH: &str = "/deermuda/logout";
+/// Choose your symbol: `name`, `pass` (password, or the session token over TLS), `symbol` -> 200 changed or
+/// unchanged, 400 not a drawable symbol, 403 wrong login or switched off, 409 taken, 429 locked out.
 pub const SYMBOL_PATH: &str = "/deermuda/symbol";
 
-/// What the HTTP side serves: the register/*.php account endpoints.
+/// What the game is told when its login arrives over plain HTTP (not through the launcher).
+pub const PLAIN_REFUSED: &str = "Log in with Deermuda-Client-Launcher.";
+
+/// What the web side serves: the register/*.php account endpoints and the launcher's.
 pub struct Site {
     pub accounts: Option<Arc<Mutex<Accounts>>>,
     pub auto_register: bool,
@@ -39,105 +56,13 @@ pub struct Site {
     pub throttle: Arc<Throttle>,
     /// Successful web logins, so the game server only publishes symbols that a login produced.
     pub tokens: Arc<LoginTokens>,
-    /// Reverse proxies whose X-Forwarded-For / X-Real-IP is believed (the real client's address).
-    pub trusted_proxies: Vec<Proxy>,
-}
-
-/// A trusted proxy: one address (`127.0.0.1`) or a network (`172.18.0.0/16`, e.g. a Docker network whose
-/// containers get a new address on each restart).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Proxy {
-    net: IpAddr,
-    prefix: u8,
-}
-
-impl Proxy {
-    /// `a.b.c.d`, `a.b.c.d/n` or the IPv6 forms, without the local-network rule.
-    fn parse_plain(s: &str) -> Option<Proxy> {
-        let (addr, prefix) = match s.split_once('/') {
-            Some((a, p)) => (a, Some(p.parse::<u8>().ok()?)),
-            None => (s, None),
-        };
-        let net = canon(addr.parse::<IpAddr>().ok()?);
-        let max = if net.is_ipv4() { 32 } else { 128 };
-        let prefix = prefix.unwrap_or(max);
-        // /0 would trust the whole internet to name its own address
-        (prefix > 0 && prefix <= max).then_some(Proxy { net, prefix })
-    }
-
-    fn is_single(&self) -> bool {
-        self.prefix == if self.net.is_ipv4() { 32 } else { 128 }
-    }
-}
-
-impl std::str::FromStr for Proxy {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Proxy, String> {
-        let s = s.trim();
-        let proxy = Proxy::parse_plain(s).ok_or_else(|| format!("{s:?} is not an IP address or network (like 127.0.0.1 or 172.18.0.0/16)"))?;
-        // A network (not a single address) must be a local one: a container network, the loopback range or a
-        // private LAN. Then nobody on the internet can be inside it and claim to be someone else.
-        let local = |r: &&str| Proxy::parse_plain(r).is_some_and(|r| r.prefix <= proxy.prefix && r.contains(proxy.net));
-        if !proxy.is_single() && !LOCAL_RANGES.iter().any(local) {
-            return Err(format!(
-                "{s:?}: only a single address, or a private network (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, \
-                 127.0.0.0/8, fc00::/7) may be trusted as a proxy network"
-            ));
-        }
-        Ok(proxy)
-    }
-}
-
-/// Networks that can't be reached from the internet: loopback, private (RFC 1918), unique-local IPv6.
-const LOCAL_RANGES: [&str; 6] = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7"];
-
-impl Proxy {
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        match (self.net, canon(ip)) {
-            (IpAddr::V4(n), IpAddr::V4(a)) => {
-                let mask = u32::MAX << (32 - self.prefix as u32);
-                u32::from(n) & mask == u32::from(a) & mask
-            }
-            (IpAddr::V6(n), IpAddr::V6(a)) => {
-                let mask = u128::MAX << (128 - self.prefix as u32);
-                u128::from(n) & mask == u128::from(a) & mask
-            }
-            _ => false,
-        }
-    }
-}
-
-impl std::fmt::Display for Proxy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.is_single() { write!(f, "{}", self.net) } else { write!(f, "{}/{}", self.net, self.prefix) }
-    }
+    /// The launcher's encrypted connection (always set by the server; None only in tests that call [`respond`]).
+    pub tls: Option<tokio_rustls::TlsAcceptor>,
 }
 
 impl Site {
     pub fn new(accounts: Option<Arc<Mutex<Accounts>>>, auto_register: bool) -> Site {
-        Site { accounts, auto_register, custom_symbols: false, throttle: Arc::default(), tokens: Arc::default(), trusted_proxies: Vec::new() }
-    }
-
-    fn is_proxy(&self, ip: IpAddr) -> bool {
-        self.trusted_proxies.iter().any(|p| p.contains(ip))
-    }
-
-    /// The address a request really comes from: the peer, or, from a trusted proxy, the client it names.
-    fn client_ip(&self, peer: IpAddr, req: &Request) -> IpAddr {
-        if !self.is_proxy(peer) {
-            return peer;
-        }
-        // X-Forwarded-For: the rightmost entry was added by our proxy (earlier ones are the client's own claims)
-        let from_xff = req.forwarded_for.as_deref().and_then(|v| v.rsplit(',').next()).and_then(|s| s.trim().parse::<IpAddr>().ok());
-        from_xff.or_else(|| req.real_ip.as_deref().and_then(|s| s.trim().parse().ok())).unwrap_or(peer)
-    }
-}
-
-/// IPv4-mapped IPv6 (::ffff:a.b.c.d) as plain IPv4, so both spellings compare equal.
-fn canon(x: IpAddr) -> IpAddr {
-    match x {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
-        v4 => v4,
+        Site { accounts, auto_register, custom_symbols: false, throttle: Arc::default(), tokens: Arc::default(), tls: None }
     }
 }
 
@@ -147,9 +72,8 @@ pub async fn serve(listener: TcpListener, site: Arc<Site>) {
         match listener.accept().await {
             Ok((sock, peer)) => {
                 let site = site.clone();
-                // claim a connection slot before spending anything on it (a trusted proxy carries many clients'
-                // requests, so only the total cap applies to it)
-                let Some(slot) = Throttle::connection(&site.throttle, peer.ip(), site.is_proxy(peer.ip())) else {
+                // claim a connection slot before spending anything on it
+                let Some(slot) = Throttle::connection(&site.throttle, peer.ip()) else {
                     refused += 1;
                     if refused.is_power_of_two() {
                         warn!(%peer, refused, "HTTP connection refused: too many open connections");
@@ -159,7 +83,7 @@ pub async fn serve(listener: TcpListener, site: Arc<Site>) {
                 };
                 tokio::spawn(async move {
                     let _slot = slot;
-                    if let Err(e) = connection(sock, site).await {
+                    if let Err(e) = accept(sock, peer, site).await {
                         debug!(%peer, "http connection ended: {e}");
                     }
                 });
@@ -172,17 +96,44 @@ pub async fn serve(listener: TcpListener, site: Arc<Site>) {
     }
 }
 
+/// Plain HTTP or TLS, by the first byte (within the head deadline).
+async fn accept(sock: TcpStream, peer: SocketAddr, site: Arc<Site>) -> std::io::Result<()> {
+    let mut first = [0u8; 1];
+    let n = match tokio::time::timeout(HEAD_DEADLINE, sock.peek(&mut first)).await {
+        Ok(r) => r?,
+        Err(_) => return Ok(()),
+    };
+    if n == 0 {
+        return Ok(());
+    }
+    if first[0] != crate::tls::HANDSHAKE_BYTE {
+        return connection(sock, peer, false, site).await;
+    }
+    let Some(acceptor) = site.tls.clone() else {
+        debug!(%peer, "TLS connection refused: no key loaded");
+        return Ok(());
+    };
+    match tokio::time::timeout(HEAD_DEADLINE, acceptor.accept(sock)).await {
+        Ok(Ok(stream)) => connection(stream, peer, true, site).await,
+        Ok(Err(e)) => {
+            debug!(%peer, "TLS handshake failed: {e}");
+            Ok(())
+        }
+        Err(_) => Ok(()),
+    }
+}
+
 struct Request {
     method: String,
     target: String,
     keep_alive: bool,
     host: String,
-    forwarded_for: Option<String>,
-    real_ip: Option<String>,
     /// Body length from `Content-Length` (0 without one), or why the body can't be read: chunked bodies,
     /// conflicting or bad lengths, too large.
     body_len: Result<usize, &'static str>,
     body: Vec<u8>,
+    /// Came over the launcher's encrypted connection.
+    secure: bool,
 }
 
 fn parse_request(head: &str) -> Option<Request> {
@@ -200,7 +151,6 @@ fn parse_request(head: &str) -> Option<Request> {
     let version = parts.next().unwrap_or("HTTP/1.0");
     let mut keep_alive = version.eq_ignore_ascii_case("HTTP/1.1");
     let mut host = String::new();
-    let (mut forwarded_for, mut real_ip) = (None, None);
     let mut body_len: Result<usize, &'static str> = Ok(0);
     let mut seen_length: Option<&str> = None;
     for l in lines {
@@ -221,17 +171,13 @@ fn parse_request(head: &str) -> Option<Request> {
             keep_alive = v.eq_ignore_ascii_case("keep-alive") || (keep_alive && !v.eq_ignore_ascii_case("close"));
         } else if k.eq_ignore_ascii_case("host") {
             host = v.to_string();
-        } else if k.eq_ignore_ascii_case("x-forwarded-for") {
-            forwarded_for = Some(v.to_string());
-        } else if k.eq_ignore_ascii_case("x-real-ip") {
-            real_ip = Some(v.to_string());
         }
     }
-    Some(Request { method, target, keep_alive, host, forwarded_for, real_ip, body_len, body: Vec::new() })
+    Some(Request { method, target, keep_alive, host, body_len, body: Vec::new(), secure: false })
 }
 
-async fn connection(mut sock: TcpStream, site: Arc<Site>) -> std::io::Result<()> {
-    let peer = sock.peer_addr()?;
+async fn connection<S: AsyncRead + AsyncWrite + Unpin>(mut sock: S, peer: SocketAddr, secure: bool, site: Arc<Site>) -> std::io::Result<()> {
+    let proto = if secure { "TLS" } else { "HTTP" };
     let mut buf: Vec<u8> = Vec::new();
     for _ in 0..MAX_REQUESTS {
         // read one request head, all of it within the deadline
@@ -256,12 +202,13 @@ async fn connection(mut sock: TcpStream, site: Arc<Site>) -> std::io::Result<()>
         let head = String::from_utf8_lossy(&buf[..end]).to_string();
         buf.drain(..end + 4);
         let Some(mut req) = parse_request(&head) else { return Ok(()) };
-        let client = site.client_ip(peer.ip(), &req);
-        // the body (only the symbol form has one) arrives within the same deadline as the head
+        req.secure = secure;
+        let client = peer.ip();
+        // the body (only the launcher's forms have one) arrives within the same deadline as the head
         let len = match req.body_len {
             Ok(n) => n,
             Err(status) => {
-                info!(%client, "HTTP {} {} -> {status} (body refused)", req.method.escape_debug(), redact(&req.target).escape_debug());
+                info!(%client, "{proto} {} {} -> {status} (body refused)", req.method.escape_debug(), redact(&req.target).escape_debug());
                 req.keep_alive = false;
                 let _ = tokio::time::timeout(WRITE_DEADLINE, write_response(&mut sock, &req, status, status.as_bytes(), "text/plain")).await;
                 return Ok(());
@@ -289,11 +236,7 @@ async fn connection(mut sock: TcpStream, site: Arc<Site>) -> std::io::Result<()>
             .await
             .map_err(std::io::Error::other)?
         };
-        if client == peer.ip() {
-            info!(%peer, host = %req.host.escape_debug(), "HTTP {} {} -> {} ({} bytes)", req.method.escape_debug(), redact(&req.target).escape_debug(), status, body.len());
-        } else {
-            info!(%client, via = %peer, host = %req.host.escape_debug(), "HTTP {} {} -> {} ({} bytes)", req.method.escape_debug(), redact(&req.target).escape_debug(), status, body.len());
-        }
+        info!(%peer, host = %req.host.escape_debug(), "{proto} {} {} -> {} ({} bytes)", req.method.escape_debug(), redact(&req.target).escape_debug(), status, body.len());
         match tokio::time::timeout(WRITE_DEADLINE, write_response(&mut sock, &req, status, &body, ctype)).await {
             Ok(r) => r?,
             Err(_) => return Ok(()),
@@ -305,7 +248,7 @@ async fn connection(mut sock: TcpStream, site: Arc<Site>) -> std::io::Result<()>
     Ok(())
 }
 
-async fn write_response(sock: &mut TcpStream, req: &Request, status: &str, body: &[u8], ctype: &str) -> std::io::Result<()> {
+async fn write_response<S: AsyncWrite + Unpin>(sock: &mut S, req: &Request, status: &str, body: &[u8], ctype: &str) -> std::io::Result<()> {
     let h = format!(
         "HTTP/1.1 {status}\r\nDate: {}\r\nServer: deermuda\r\nX-Deermuda: {}\r\nContent-Length: {}\r\nContent-Type: {ctype}\r\nConnection: {}\r\n\r\n",
         http_date(SystemTime::now()),
@@ -317,6 +260,7 @@ async fn write_response(sock: &mut TcpStream, req: &Request, status: &str, body:
     if !req.method.eq_ignore_ascii_case("HEAD") {
         sock.write_all(body).await?;
     }
+    sock.flush().await?;
     if !req.keep_alive {
         let _ = tokio::time::timeout(Duration::from_secs(2), sock.shutdown()).await;
     }
@@ -342,8 +286,14 @@ pub fn query(target: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+type Reply = (&'static str, Vec<u8>, &'static str);
+
+fn text(status: &'static str, msg: &str) -> Reply {
+    (status, format!("{msg}\n").into_bytes(), "text/plain; charset=utf-8")
+}
+
 /// The login and spell-saving scripts under `register/` (`deermuda_interop::web`).
-fn php(req: &Request, site: &Site, script: &str, ip: IpAddr, now: Instant) -> Option<(&'static str, Vec<u8>, &'static str)> {
+fn php(req: &Request, site: &Site, script: &str, ip: IpAddr, now: Instant) -> Option<Reply> {
     let accounts = site.accounts.as_ref()?;
     let login = web::LOGIN_SCRIPTS.contains(&script);
     if !login && script != web::SAVE_SCRIPT {
@@ -353,6 +303,11 @@ fn php(req: &Request, site: &Site, script: &str, ip: IpAddr, now: Instant) -> Op
     let get = |k: &str| q.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()).unwrap_or_default();
     let (name, pass) = (get("name"), get("pass"));
     let shown = name.escape_debug().to_string();
+    // only through the launcher's encrypted connection; a password sent in plain text is not even looked at
+    if !req.secure {
+        info!(name = %shown, %ip, "plain-HTTP login refused: logins only through Deermuda-Client-Launcher");
+        return Some(("200 OK", format!("{PLAIN_REFUSED}\n").into_bytes(), "text/html"));
+    }
     let th = &site.throttle;
     // too many failures from this address or for this name: answer like a wrong password, without checking
     if th.login_blocked(now, ip, &name) {
@@ -363,7 +318,7 @@ fn php(req: &Request, site: &Site, script: &str, ip: IpAddr, now: Instant) -> Op
     let body = match login {
         true => {
             let may_register = site.auto_register && th.may_register(now, ip);
-            let r = db.login(&name, &pass, may_register);
+            let r = db.login(&name, &pass, may_register, req.secure);
             match &r {
                 Login::Ok(a) => {
                     info!(name = %a.name.escape_debug(), symbol = %a.symbol, admin = a.admin, "web login ok");
@@ -390,7 +345,7 @@ fn php(req: &Request, site: &Site, script: &str, ip: IpAddr, now: Instant) -> Op
             r.response()
         }
         _ => {
-            if db.save_spells(&name, &pass, &get("spelldata")) {
+            if db.save_spells(&name, &pass, &get("spelldata"), req.secure) {
                 info!(name = %shown, "player data saved");
                 "OK\n".to_string()
             } else {
@@ -403,12 +358,90 @@ fn php(req: &Request, site: &Site, script: &str, ip: IpAddr, now: Instant) -> Op
     Some(("200 OK", body.into_bytes(), "text/html"))
 }
 
-/// [`SYMBOL_PATH`]: a player chooses their own symbol with their account name and password.
-fn choose_symbol(req: &Request, site: &Site, ip: IpAddr, now: Instant) -> (&'static str, Vec<u8>, &'static str) {
-    let text = |status: &'static str, msg: &str| (status, format!("{msg}\n").into_bytes(), "text/plain; charset=utf-8");
+/// The form of a launcher endpoint (POST, only over the encrypted connection).
+fn launcher_form(req: &Request) -> Result<Vec<(String, String)>, Reply> {
     if !req.method.eq_ignore_ascii_case("POST") {
-        return text("405 Method Not Allowed", "Send the symbol form with POST.");
+        return Err(text("405 Method Not Allowed", "Send the form with POST."));
     }
+    if !req.secure {
+        return Err(text("403 Forbidden", "This needs Deermuda-Client-Launcher's encrypted connection."));
+    }
+    Ok(query(&format!("?{}", String::from_utf8_lossy(&req.body))))
+}
+
+fn field(form: &[(String, String)], k: &str) -> String {
+    form.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()).unwrap_or_default()
+}
+
+/// [`SESSION_PATH`]: the launcher logs in with the password and gets a session token for its bridge.
+fn open_session(req: &Request, site: &Site, ip: IpAddr, now: Instant) -> Reply {
+    let form = match launcher_form(req) {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
+    let Some(accounts) = site.accounts.as_ref() else { return text("403 Forbidden", "This server has no player accounts.") };
+    let (name, pass, token) = (field(&form, "name"), field(&form, "pass"), field(&form, "token"));
+    if name.is_empty() || (pass.is_empty() && token.is_empty()) {
+        return text("400 Bad Request", "Enter your account name and password.");
+    }
+    let shown = name.escape_debug().to_string();
+    let th = &site.throttle;
+    if th.login_blocked(now, ip, &name) {
+        warn!(name = %shown, %ip, "launcher login refused: too many failed attempts (try again in 15 minutes)");
+        return text("429 Too Many Requests", "Too many failed logins for this account or from your address. Try again in 15 minutes.");
+    }
+    let db = accounts.lock().unwrap_or_else(|e| e.into_inner());
+    if pass.is_empty() {
+        // a check of a session the launcher already has
+        return match db.resume_session(&name, &token) {
+            Some(a) => ("200 OK", format!("token={token}\nname={}\nsymbol={}\n", a.name, a.symbol).into_bytes(), "text/plain; charset=utf-8"),
+            None => {
+                debug!(name = %shown, "launcher session check: ended");
+                th.login_failed(now, ip, &name);
+                text("403 Forbidden", "Your launcher login has ended. Log in again.")
+            }
+        };
+    }
+    let may_register = site.auto_register && th.may_register(now, ip);
+    match db.open_session(&name, &pass, may_register) {
+        Session::Opened { token, account, created } => {
+            if created {
+                th.registered(now, ip);
+                info!(name = %account.name.escape_debug(), symbol = %account.symbol, %ip, "launcher login: new account registered");
+            } else {
+                info!(name = %account.name.escape_debug(), symbol = %account.symbol, "launcher login ok");
+            }
+            ("200 OK", format!("token={token}\nname={}\nsymbol={}\n", account.name, account.symbol).into_bytes(), "text/plain; charset=utf-8")
+        }
+        Session::WrongPassword | Session::Unknown => {
+            warn!(name = %shown, %ip, "launcher login: wrong name or password");
+            th.login_failed(now, ip, &name);
+            text("403 Forbidden", "Wrong account name or password.")
+        }
+    }
+}
+
+/// [`LOGOUT_PATH`]: the launcher's token stops working.
+fn close_session(req: &Request, site: &Site) -> Reply {
+    let form = match launcher_form(req) {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
+    if let Some(accounts) = site.accounts.as_ref() {
+        let name = field(&form, "name");
+        if accounts.lock().unwrap_or_else(|e| e.into_inner()).close_session(&name, &field(&form, "token")) {
+            info!(name = %name.escape_debug(), "launcher logged out");
+        }
+    }
+    text("200 OK", "Logged out.")
+}
+
+/// [`SYMBOL_PATH`]: a player chooses their own symbol with their account name and password (or session token).
+fn choose_symbol(req: &Request, site: &Site, ip: IpAddr, now: Instant) -> Reply {
+    let form = match launcher_form(req) {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
     let Some(accounts) = site.accounts.as_ref() else {
         return text("403 Forbidden", "This server has no player accounts.");
     };
@@ -416,9 +449,7 @@ fn choose_symbol(req: &Request, site: &Site, ip: IpAddr, now: Instant) -> (&'sta
         info!(%ip, "symbol change refused: players can't choose their symbol on this server ([accounts] custom_symbols)");
         return text("403 Forbidden", "This server doesn't let players choose their own symbol.");
     }
-    let form = query(&format!("?{}", String::from_utf8_lossy(&req.body)));
-    let get = |k: &str| form.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()).unwrap_or_default();
-    let (name, pass, wanted) = (get("name"), get("pass"), get("symbol"));
+    let (name, pass, wanted) = (field(&form, "name"), field(&form, "pass"), field(&form, "symbol"));
     if name.is_empty() || pass.is_empty() {
         return text("400 Bad Request", "Enter your account name and password.");
     }
@@ -429,7 +460,7 @@ fn choose_symbol(req: &Request, site: &Site, ip: IpAddr, now: Instant) -> (&'sta
         return text("429 Too Many Requests", "Too many failed logins for this account or from your address. Try again in 15 minutes.");
     }
     let db = accounts.lock().unwrap_or_else(|e| e.into_inner());
-    match db.set_symbol(&name, &pass, wanted.trim()) {
+    match db.set_symbol(&name, &pass, wanted.trim(), req.secure) {
         SetSymbol::Changed { old, new } => {
             info!(name = %shown, old = %old.escape_debug(), new = %new, %ip, "symbol changed by the player");
             text("200 OK", &format!("Your symbol is now {new}. The game shows it from your next login."))
@@ -448,8 +479,14 @@ fn choose_symbol(req: &Request, site: &Site, ip: IpAddr, now: Instant) -> (&'sta
     }
 }
 
-fn respond(req: &Request, site: &Site, ip: IpAddr, now: Instant) -> (&'static str, Vec<u8>, &'static str) {
+fn respond(req: &Request, site: &Site, ip: IpAddr, now: Instant) -> Reply {
     let path = req.target.split(['?', '#']).next().unwrap_or("/");
+    if path.eq_ignore_ascii_case(SESSION_PATH) {
+        return open_session(req, site, ip, now);
+    }
+    if path.eq_ignore_ascii_case(LOGOUT_PATH) {
+        return close_session(req, site);
+    }
     if path.eq_ignore_ascii_case(SYMBOL_PATH) {
         return choose_symbol(req, site, ip, now);
     }
@@ -516,12 +553,21 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 mod tests {
     use super::*;
 
+    /// A request over the launcher's encrypted connection (the only way in); [`plain`] for one without TLS.
     fn get_req(target: &str) -> Request {
-        Request { method: "GET".into(), target: target.into(), keep_alive: true, host: "forest.example.org".into(), forwarded_for: None, real_ip: None, body_len: Ok(0), body: Vec::new() }
+        Request { method: "GET".into(), target: target.into(), keep_alive: true, host: "forest.example.org".into(), body_len: Ok(0), body: Vec::new(), secure: true }
     }
 
     fn post_req(target: &str, body: &str) -> Request {
         Request { method: "POST".into(), body_len: Ok(body.len()), body: body.as_bytes().to_vec(), ..get_req(target) }
+    }
+
+    fn plain(r: Request) -> Request {
+        Request { secure: false, ..r }
+    }
+
+    fn tls(r: Request) -> Request {
+        Request { secure: true, ..r }
     }
 
     #[test]
@@ -572,6 +618,59 @@ mod tests {
         assert_eq!(call(&none, "name=Deer&pass=pw&symbol=Ods7").1, "This server has no player accounts.\n");
         // the game's endpoints still take only GET/HEAD
         assert_eq!(respond(&post_req("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=pw", ""), &site, ip, now).0, "405 Method Not Allowed");
+        // never without TLS
+        site.custom_symbols = true;
+        assert_eq!(respond(&plain(post_req("/deermuda/symbol", "name=Deer&pass=pw&symbol=Ods7")), &site, ip, now).0, "403 Forbidden");
+        assert_eq!(site.accounts.as_ref().unwrap().lock().unwrap().get("Deer").unwrap().unwrap().symbol, "CSgv");
+    }
+
+    #[test]
+    fn launcher_sessions() {
+        let accounts = Accounts::in_memory().unwrap();
+        accounts.create("Deer", "pw", Some("AQet")).unwrap();
+        let mut site = Site::new(Some(Arc::new(Mutex::new(accounts))), false);
+        site.custom_symbols = true;
+        let now = Instant::now();
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        let call = |site: &Site, r: Request| {
+            let (status, body, _) = respond(&r, site, ip, now);
+            (status, String::from_utf8(body).unwrap())
+        };
+        // only over the encrypted connection, only POST
+        assert_eq!(call(&site, plain(post_req(SESSION_PATH, "name=Deer&pass=pw"))), ("403 Forbidden", "This needs Deermuda-Client-Launcher's encrypted connection.\n".into()));
+        assert_eq!(call(&site, tls(get_req("/deermuda/session?name=Deer&pass=pw"))).0, "405 Method Not Allowed");
+        assert_eq!(call(&site, tls(post_req(SESSION_PATH, "name=Deer&pass=nope"))), ("403 Forbidden", "Wrong account name or password.\n".into()));
+        assert_eq!(call(&site, tls(post_req(SESSION_PATH, "name=Deer"))).0, "400 Bad Request");
+        let (status, body) = call(&site, tls(post_req(SESSION_PATH, "name=deer&pass=pw")));
+        assert_eq!(status, "200 OK");
+        let token = body.lines().find_map(|l| l.strip_prefix("token=")).unwrap().to_string();
+        assert!(body.ends_with("\nname=Deer\nsymbol=AQet\n"), "{body}");
+        // the launcher checks its session before it starts the game
+        assert_eq!(call(&site, tls(post_req(SESSION_PATH, &format!("name=Deer&token={token}")))), ("200 OK", body.clone()));
+        assert_eq!(call(&site, plain(post_req(SESSION_PATH, &format!("name=Deer&token={token}")))).0, "403 Forbidden", "only over TLS");
+        assert_eq!(call(&site, tls(post_req(SESSION_PATH, "name=Deer&token=dmt_00"))).0, "403 Forbidden");
+        assert_eq!(call(&site, tls(post_req(SESSION_PATH, &format!("name=Fawn&token={token}")))).0, "403 Forbidden", "another account's token");
+        // the bridge's game requests carry the token instead of the password
+        let login = format!("/TheEndlessForest/register/logingetdata.php?name=Deer&pass={token}");
+        assert_eq!(call(&site, tls(get_req(&login))).1, "AQet\n4\n0,0,0,0\n0\n");
+        assert!(site.tokens.take(now, b"AQet"), "and the symbol may be worn");
+        // the game's cache check (`.php_name=..`, HEAD) goes through as well
+        let head = parse_request(&format!("HEAD {} HTTP/1.1\r\nHost: a", login.replace("logingetdata.php?", "logingetdata.php_"))).unwrap();
+        assert_eq!(call(&site, tls(head)).0, "200 OK");
+        assert_eq!(call(&site, plain(get_req(&login))).1, format!("{PLAIN_REFUSED}\n"), "nothing logs in over plain HTTP");
+        let save = format!("/TheEndlessForest/register/saveplayerdata.php?name=Deer&pass={token}&spellData=1,2,3,4");
+        assert_eq!(call(&site, tls(get_req(&save))).1, "OK\n");
+        assert_eq!(call(&site, tls(post_req(SYMBOL_PATH, &format!("name=Deer&pass={token}&symbol=CSgv")))).0, "200 OK");
+        // the game's own plain-HTTP login is refused without checking the password; nothing changes
+        assert_eq!(call(&site, plain(get_req("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=pw"))).1, format!("{PLAIN_REFUSED}\n"));
+        assert_eq!(call(&site, plain(get_req("/TheEndlessForest/register/saveplayerdata.php?name=Deer&pass=pw&spellData=1,1,1,1"))).1, format!("{PLAIN_REFUSED}\n"));
+        assert_eq!(call(&site, plain(post_req(SYMBOL_PATH, "name=Deer&pass=pw&symbol=AQet"))).0, "403 Forbidden");
+        assert_eq!(call(&site, tls(get_req(&login))).1, "CSgv\n4\n1,2,3,4\n0\n");
+        // logging out ends the token
+        assert_eq!(call(&site, plain(post_req(LOGOUT_PATH, &format!("name=Deer&token={token}")))).0, "403 Forbidden", "only over TLS");
+        assert_eq!(call(&site, tls(post_req(LOGOUT_PATH, &format!("name=Deer&token={token}")))), ("200 OK", "Logged out.\n".into()));
+        assert_eq!(call(&site, tls(get_req(&login))).1, "Wrong password.\n");
+        assert_eq!(call(&site, tls(post_req(SESSION_PATH, &format!("name=Deer&token={token}")))), ("403 Forbidden", "Your launcher login has ended. Log in again.\n".into()));
     }
 
     #[test]
@@ -627,56 +726,18 @@ mod tests {
         }
         // successful logins issued claimable symbol tokens
         assert!(site.tokens.take(Instant::now(), b"FTiy"));
-    }
-
-    #[test]
-    fn forwarded_for_only_from_trusted_proxies() {
-        let mut site = Site::new(None, false);
-        site.trusted_proxies = vec!["127.0.0.1".parse().unwrap()];
-        let req = |xff: Option<&str>, real: Option<&str>| parse_request(&format!(
-            "GET / HTTP/1.1\r\nHost: h{}{}",
-            xff.map(|v| format!("\r\nX-Forwarded-For: {v}")).unwrap_or_default(),
-            real.map(|v| format!("\r\nX-Real-IP: {v}")).unwrap_or_default()
-        ))
-        .unwrap();
-        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
-        // from the proxy: the rightmost X-Forwarded-For entry (what nginx added), not what the client claimed
-        assert_eq!(site.client_ip(ip("127.0.0.1"), &req(Some("6.6.6.6, 203.0.113.7"), None)), ip("203.0.113.7"));
-        assert_eq!(site.client_ip(ip("::ffff:127.0.0.1"), &req(Some("203.0.113.7"), None)), ip("203.0.113.7"));
-        assert_eq!(site.client_ip(ip("127.0.0.1"), &req(None, Some("198.51.100.4"))), ip("198.51.100.4"));
-        assert_eq!(site.client_ip(ip("127.0.0.1"), &req(Some("garbage"), None)), ip("127.0.0.1"));
-        // from anyone else: headers ignored
-        assert_eq!(site.client_ip(ip("203.0.113.9"), &req(Some("1.2.3.4"), Some("1.2.3.4"))), ip("203.0.113.9"));
-
-        // a whole Docker network (the nginx container's address changes on restart)
-        site.trusted_proxies = vec!["172.18.0.0/16".parse().unwrap()];
-        assert_eq!(site.client_ip(ip("172.18.0.5"), &req(Some("203.0.113.7"), None)), ip("203.0.113.7"));
-        assert_eq!(site.client_ip(ip("::ffff:172.18.255.254"), &req(Some("203.0.113.7"), None)), ip("203.0.113.7"));
-        assert_eq!(site.client_ip(ip("172.19.0.5"), &req(Some("203.0.113.7"), None)), ip("172.19.0.5"));
-        assert_eq!(site.client_ip(ip("203.0.113.9"), &req(Some("1.2.3.4"), None)), ip("203.0.113.9"));
-    }
-
-    #[test]
-    fn trusted_proxy_syntax() {
-        let p = |s: &str| s.parse::<Proxy>();
-        assert_eq!(p(" 127.0.0.1 ").unwrap().to_string(), "127.0.0.1");
-        assert_eq!(p("172.18.0.0/16").unwrap().to_string(), "172.18.0.0/16");
-        assert_eq!(p("::ffff:10.0.0.1").unwrap().to_string(), "10.0.0.1");
-        assert!(p("fd00::/8").unwrap().contains("fd12::1".parse().unwrap()));
-        assert!(!p("fd00::/8").unwrap().contains("10.0.0.1".parse().unwrap()));
-        assert!(p("10.0.0.0/8").unwrap().contains("10.255.1.2".parse().unwrap()));
-        assert!(!p("10.0.0.0/8").unwrap().contains("11.0.0.1".parse().unwrap()));
-        // the whole internet, bad prefixes and junk are refused
-        for bad in ["0.0.0.0/0", "::/0", "10.0.0.0/33", "fd00::/129", "10.0.0.0/", "10.0.0.0/x", "nginx", ""] {
-            assert!(p(bad).is_err(), "{bad:?}");
+        // without TLS (a game the launcher didn't start): refused without looking at the password, no account
+        // created, no symbol published, no failed attempt counted
+        let plain_call = |t: &str| String::from_utf8(respond(&plain(get_req(t)), &site, ip, Instant::now()).1).unwrap();
+        while site.tokens.take(Instant::now(), b"FTiy") {}
+        for _ in 0..crate::guard::limits::FAILS_PER_IP + 1 {
+            assert_eq!(plain_call("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=pw"), format!("{PLAIN_REFUSED}\n"));
         }
-        // networks only if they are local: public ones, and ranges wider than the private block, are refused
-        for bad in ["203.0.113.0/24", "8.0.0.0/8", "172.0.0.0/8", "172.16.0.0/11", "10.0.0.0/7", "2001:db8::/32", "::/1"] {
-            assert!(p(bad).is_err(), "{bad:?}");
-        }
-        for ok in ["172.17.0.0/16", "172.31.255.0/24", "10.88.0.0/16", "192.168.1.0/24", "127.0.0.0/8", "fd00::/8", "203.0.113.5"] {
-            assert!(p(ok).is_ok(), "{ok:?}");
-        }
+        assert_eq!(plain_call("/TheEndlessForest/register/logingetdata.php?name=Newcomer&pass=pw"), format!("{PLAIN_REFUSED}\n"));
+        assert_eq!(plain_call("/TheEndlessForest/register/saveplayerdata.php?name=Deer&pass=pw&spellData=9,9,9,9"), format!("{PLAIN_REFUSED}\n"));
+        assert!(!site.tokens.take(Instant::now(), b"FTiy"));
+        assert!(site.accounts.as_ref().unwrap().lock().unwrap().get("Newcomer").unwrap().is_none());
+        assert_eq!(call("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=pw").1, "FTiy\n4\n2.,6,19,18\n0\n", "still not locked out");
     }
 
     #[test]
@@ -693,11 +754,16 @@ mod tests {
         }
         // locked: even the right password is refused now (from anywhere, for this name)
         assert_eq!(call("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=right", "198.51.100.7"), "Wrong password.\n");
+        // ... and through the launcher too
+        let (status, _, _) = respond(&tls(post_req(SESSION_PATH, "name=Deer&pass=right")), &site, "198.51.100.7".parse().unwrap(), now);
+        assert_eq!(status, "429 Too Many Requests");
         // auto-registration: 3 accounts per address per hour
         for i in 0..crate::guard::limits::REGS_PER_IP {
             assert!(call(&format!("/TheEndlessForest/register/logingetdata.php?name=New{i}&pass=pw"), "198.51.100.8").ends_with("\n0\n"));
         }
         assert_eq!(call("/TheEndlessForest/register/logingetdata.php?name=New9&pass=pw", "198.51.100.8"), "Please register.\n");
+        let (status, _, _) = respond(&tls(post_req(SESSION_PATH, "name=New10&pass=pw")), &site, "198.51.100.8".parse().unwrap(), now);
+        assert_eq!(status, "403 Forbidden", "the launcher is held to the same registration limit");
         // a path with a password that is not an endpoint is not echoed anywhere
         assert_eq!(redact("/x/nope.php?pass=hunter2"), "/x/nope.php?pass=***");
     }
@@ -710,7 +776,127 @@ mod tests {
         assert_eq!(r.target, "/TheEndlessForest/register/logingetdataDEV.php?name=fawn&pass=x");
         assert_eq!(redact(&r.target), "/TheEndlessForest/register/logingetdataDEV.php?name=fawn&pass=***");
         let r = parse_request("HEAD / HTTP/1.1\r\nConnection: close").unwrap();
-        assert!(!r.keep_alive);
+        assert!(!r.keep_alive && !r.secure);
         assert!(parse_request("").is_none());
+        // forwarding headers mean nothing (no reverse-proxy support)
+        let r = parse_request("GET / HTTP/1.1\r\nX-Forwarded-For: 198.51.100.1\r\nX-Real-IP: 198.51.100.1").unwrap();
+        assert_eq!(r.host, "");
+    }
+
+    /// A client like the launcher's: TLS 1.3, the server's raw public key pinned by fingerprint.
+    #[derive(Debug)]
+    struct Pinned(String);
+
+    impl rustls::client::danger::ServerCertVerifier for Pinned {
+        fn verify_server_cert(
+            &self,
+            end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            if crate::tls::fingerprint(end_entity.as_ref()) == self.0 {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            } else {
+                Err(rustls::Error::General("key changed".into()))
+            }
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Err(rustls::Error::General("TLS 1.3 only".into()))
+        }
+        fn verify_tls13_signature(
+            &self,
+            msg: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature_with_raw_key(
+                msg,
+                &rustls::pki_types::SubjectPublicKeyInfoDer::from(cert.as_ref()),
+                dss,
+                &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            )
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
+        }
+        fn requires_raw_public_keys(&self) -> bool {
+            true
+        }
+    }
+
+    async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, req: &str) -> String {
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut out)).await;
+        String::from_utf8_lossy(&out).to_string()
+    }
+
+    #[tokio::test]
+    async fn tls_and_plain_http_on_one_port() {
+        let key = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let id = crate::tls::identity(key.as_ref().to_vec()).unwrap();
+        let accounts = Accounts::in_memory().unwrap();
+        accounts.create("Deer", "pw", Some("AQet")).unwrap();
+        let mut site = Site::new(Some(Arc::new(Mutex::new(accounts))), false);
+        site.tls = Some(tokio_rustls::TlsAcceptor::from(id.config.clone()));
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(serve(l, Arc::new(site)));
+
+        let connector = |pin: &str| {
+            let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(Pinned(pin.to_string())))
+                .with_no_client_auth();
+            tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        };
+        let name = rustls::pki_types::ServerName::try_from("forest.example.org").unwrap();
+        let form = "name=Deer&pass=pw";
+        let post = format!("POST {SESSION_PATH} HTTP/1.1\r\nHost: forest.example.org\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}", form.len());
+
+        // the launcher logs in over TLS
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let s = connector(&id.fingerprint).connect(name.clone(), tcp).await.unwrap();
+        let reply = exchange(s, &post).await;
+        assert!(reply.starts_with("HTTP/1.1 200 OK\r\n") && reply.contains("\r\n\r\ntoken=dmt_"), "{reply}");
+        let token = reply.split("token=").nth(1).unwrap().lines().next().unwrap().to_string();
+
+        // its bridge: the game's request, with the token, over TLS
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let s = connector(&id.fingerprint).connect(name.clone(), tcp).await.unwrap();
+        let reply = exchange(s, &format!("GET /TheEndlessForest/register/logingetdata.php?name=Deer&pass={token} HTTP/1.0\r\nHost: forest.example.org\r\n\r\n")).await;
+        assert!(reply.ends_with("\r\n\r\nAQet\n4\n0,0,0,0\n0\n"), "{reply}");
+
+        // the same port answers plain HTTP only to say where to log in: neither the token nor the password works
+        for pass in [token.as_str(), "pw"] {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let reply = exchange(tcp, &format!("GET /TheEndlessForest/register/logingetdata.php?name=Deer&pass={pass} HTTP/1.0\r\n\r\n")).await;
+            assert!(reply.ends_with(&format!("\r\n\r\n{PLAIN_REFUSED}\n")), "{reply}");
+        }
+        // and the launcher's endpoints refuse plain HTTP
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        assert!(exchange(tcp, &post).await.starts_with("HTTP/1.1 403 Forbidden"));
+
+        // a client that expects another key refuses to talk (nothing is sent)
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        assert!(connector("SHA256:someone-else").connect(name.clone(), tcp).await.is_err());
+        // a client that wants a CA certificate gets no handshake
+        let roots = rustls::RootCertStore::empty();
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        assert!(tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(name, tcp).await.is_err());
     }
 }

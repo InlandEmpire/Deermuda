@@ -20,11 +20,9 @@ max_per_ip = 8
 [http]
 enabled = true
 bind = "0.0.0.0:8080"
-# Only the login endpoints are served (patched clients keep their startup files locally).
-# Behind a reverse proxy (nginx): the proxy's address as deermuda sees it, so X-Forwarded-For is believed from it
-# (and only from it). Usually set with the DEERMUDA_TRUSTED_PROXIES environment variable instead (docs/DOCKER.md).
-# Single addresses, or private networks such as a Docker network ("172.18.0.0/16"); public networks are refused.
-trusted_proxies = []
+# Only the login endpoints are served, only over Deermuda-Client-Launcher's encrypted connection (TLS 1.3).
+# Its key, made on first start; keep docker-data (players' launchers remember this key). `deermuda fingerprint` prints it.
+tls_key = "/data/deermuda-tls.key"
 
 [q3d]
 player_control_updates = true
@@ -37,8 +35,8 @@ db = "/data/deermuda-accounts.sqlite"
 # Anyone who can reach the server may create an account by logging in with a new name (limited per address
 # and per hour). Set false to only allow accounts made with `account add` in the console.
 auto_register = true
-# Players may choose their own symbol with Deermuda-Client-Patcher (account name + password). Usually switched with
-# the DEERMUDA_CUSTOM_SYMBOLS environment variable instead (true/false, docs/DOCKER.md).
+# Players may choose their own symbol with Deermuda-Client-Launcher. Usually switched with the
+# DEERMUDA_CUSTOM_SYMBOLS environment variable instead (true/false, docs/DOCKER.md).
 custom_symbols = true
 
 [game]

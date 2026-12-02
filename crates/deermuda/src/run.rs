@@ -107,19 +107,14 @@ pub async fn run(cfg: Config) -> Result<(), String> {
     let mut login_tokens: Option<Arc<crate::guard::LoginTokens>> = None;
     if cfg.http.enabled {
         let l = TcpListener::bind(&cfg.http.bind).await.map_err(|e| format!("cannot bind HTTP {}: {e}", cfg.http.bind))?;
-        info!("HTTP (login) on {}", cfg.http.bind);
         let mut site = crate::http::Site::new(accounts.clone(), cfg.accounts.auto_register);
         site.custom_symbols = cfg.accounts.custom_symbols;
-        for p in &cfg.http.trusted_proxies {
-            match p.parse::<crate::http::Proxy>() {
-                Ok(proxy) => site.trusted_proxies.push(proxy),
-                Err(e) => return Err(format!("[http] trusted_proxies: {e}")),
-            }
+        let (id, created) = crate::tls::load_or_create(&cfg.http.tls_key).map_err(|e| format!("[http] tls_key: {e}"))?;
+        if created {
+            info!("TLS: made a new key in {} (keep it: players' launchers remember it)", cfg.http.tls_key.display());
         }
-        if !site.trusted_proxies.is_empty() {
-            let list: Vec<String> = site.trusted_proxies.iter().map(|p| p.to_string()).collect();
-            info!("HTTP: X-Forwarded-For is believed from {} (reverse proxy)", list.join(", "));
-        }
+        info!("login (Deermuda-Client-Launcher, TLS) on {}; key fingerprint {}", cfg.http.bind, id.fingerprint);
+        site.tls = Some(tokio_rustls::TlsAcceptor::from(id.config));
         if accounts.is_some() {
             login_tokens = Some(site.tokens.clone());
         }

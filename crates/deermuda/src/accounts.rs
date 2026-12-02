@@ -1,6 +1,7 @@
 //! Player accounts (SQLite).
 //!
-//! The client logs in over plain HTTP: `register/logingetdata.php?name=<n>&pass=<p>`. The client reads the reply
+//! The client logs in with `register/logingetdata.php?name=<n>&pass=<p>` (it can only send plain HTTP; the server
+//! only takes it through Deermuda-Client-Launcher's bridge, over TLS, see [`crate::http`]). The client reads the reply
 //! as rows split on `\n` (texts and defaults in `deermuda_interop::login`):
 //!   row 0: the player's symbol, 4 characters or a glyph-set digit and 4 characters (the login counts as correct
 //!          iff its length is 4 or 5; `deermuda_interop::symbol`),
@@ -9,6 +10,11 @@
 //!   row 2: spell data, entries split on `;`, columns `antlers,mask,skin,body`
 //!   row 3: festival ticket (`0` = none)
 //! Spells are saved with `register/saveplayerdata.php?name=<n>&pass=<p>&spellData=<a,m,s,b>`.
+//!
+//! Sessions: Deermuda-Client-Launcher logs in once with the password (over TLS) and gets a random session token.
+//! Its bridge then sends that token as `pass` for the game's requests (over TLS too), so the password itself never
+//! leaves the launcher again. Tokens are only accepted on the encrypted connection, are stored as SHA-256 hashes,
+//! expire after [`SESSION_IDLE_DAYS`] unused, and a new password revokes them all.
 
 use std::path::Path;
 
@@ -168,6 +174,40 @@ pub const MAX_NEW_NAME: usize = 32;
 /// Auto-registration stops at this many accounts (`deermuda account add` still works).
 pub const MAX_ACCOUNTS: usize = 10_000;
 
+/// Session tokens start with this (then 48 hex digits: 192 random bits).
+pub const TOKEN_PREFIX: &str = "dmt_";
+/// A session unused for this long expires.
+pub const SESSION_IDLE_DAYS: i64 = 30;
+/// Sessions kept per account (the oldest go first): one per launcher the player logs in from.
+pub const MAX_SESSIONS: usize = 10;
+
+fn is_token(s: &str) -> bool {
+    s.len() == TOKEN_PREFIX.len() + 48 && s.starts_with(TOKEN_PREFIX) && s[TOKEN_PREFIX.len()..].bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn new_token() -> String {
+    use ring::rand::SecureRandom;
+    let mut b = [0u8; 24];
+    ring::rand::SystemRandom::new().fill(&mut b).expect("the system's random number generator");
+    format!("{TOKEN_PREFIX}{}", deermuda_proto::wire::hex(&b))
+}
+
+fn token_hash(token: &str) -> String {
+    deermuda_proto::wire::hex(&Sha256::digest(token.as_bytes()))
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// What a launcher login produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Session {
+    Opened { token: String, account: Account, created: bool },
+    WrongPassword,
+    Unknown,
+}
+
 fn random_u64() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -238,6 +278,12 @@ impl Accounts {
                 name TEXT NOT NULL,
                 value BLOB NOT NULL,
                 updated INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sessions (
+                hash TEXT PRIMARY KEY,
+                name TEXT NOT NULL COLLATE NOCASE,
+                created INTEGER NOT NULL,
+                last_used INTEGER NOT NULL
             );",
         )?;
         // migrations for databases created by older versions
@@ -350,12 +396,87 @@ impl Accounts {
     }
 
     pub fn delete(&self, name: &str) -> rusqlite::Result<bool> {
+        self.db.execute("DELETE FROM sessions WHERE name = ?1", params![name])?;
         Ok(self.db.execute("DELETE FROM accounts WHERE name = ?1", params![name])? > 0)
     }
 
+    /// A new password also logs the account out of every launcher.
     pub fn set_password(&self, name: &str, password: &str) -> rusqlite::Result<bool> {
         let salt = new_salt();
-        Ok(self.db.execute("UPDATE accounts SET salt = ?2, hash = ?3 WHERE name = ?1", params![name, salt, hash(&salt, password)])? > 0)
+        let changed = self.db.execute("UPDATE accounts SET salt = ?2, hash = ?3 WHERE name = ?1", params![name, salt, hash(&salt, password)])? > 0;
+        self.db.execute("DELETE FROM sessions WHERE name = ?1", params![name])?;
+        Ok(changed)
+    }
+
+    /// A launcher logs in with the password: a new session token (the account is created like a game login would
+    /// be, if `auto_register`).
+    pub fn open_session(&self, name: &str, password: &str, auto_register: bool) -> Session {
+        let (account, created) = match self.login(name, password, auto_register, false) {
+            Login::Ok(a) => (a, false),
+            Login::Created(a) => (a, true),
+            Login::WrongPassword => return Session::WrongPassword,
+            Login::Unknown => return Session::Unknown,
+        };
+        let token = new_token();
+        let now = unix_now();
+        let r = self
+            .db
+            .execute("INSERT INTO sessions (hash, name, created, last_used) VALUES (?1, ?2, ?3, ?3)", params![token_hash(&token), account.name, now])
+            .and_then(|_| {
+                // keep the new session and the most recently used others
+                self.db.execute(
+                    "DELETE FROM sessions WHERE name = ?1 AND hash <> ?3 AND hash NOT IN \
+                     (SELECT hash FROM sessions WHERE name = ?1 AND hash <> ?3 ORDER BY last_used DESC, created DESC LIMIT ?2)",
+                    params![account.name, MAX_SESSIONS as i64 - 1, token_hash(&token)],
+                )
+            })
+            .and_then(|_| self.db.execute("DELETE FROM sessions WHERE last_used < ?1", params![now - SESSION_IDLE_DAYS * 86_400]));
+        match r {
+            Ok(_) => Session::Opened { token, account, created },
+            Err(e) => {
+                tracing::error!("account database error: {e}");
+                Session::Unknown
+            }
+        }
+    }
+
+    /// The launcher logs out: its token stops working. False if there was no such session.
+    pub fn close_session(&self, name: &str, token: &str) -> bool {
+        self.db.execute("DELETE FROM sessions WHERE hash = ?1 AND name = ?2", params![token_hash(token), name]).is_ok_and(|n| n > 0)
+    }
+
+    /// Open sessions of an account (for the console).
+    pub fn session_count(&self, name: &str) -> usize {
+        let cutoff = unix_now() - SESSION_IDLE_DAYS * 86_400;
+        self.db
+            .query_row("SELECT COUNT(*) FROM sessions WHERE name = ?1 AND last_used >= ?2", params![name, cutoff], |r| r.get::<_, i64>(0))
+            .map(|n| n as usize)
+            .unwrap_or(0)
+    }
+
+    /// Log an account out of every launcher.
+    pub fn close_sessions(&self, name: &str) -> rusqlite::Result<usize> {
+        self.db.execute("DELETE FROM sessions WHERE name = ?1", params![name])
+    }
+
+    /// The account of a launcher session that is still open (and marks it used), for the launcher's check before it
+    /// starts the game.
+    pub fn resume_session(&self, name: &str, token: &str) -> Option<Account> {
+        if !is_token(token) {
+            return None;
+        }
+        self.session_account(name, token).ok().flatten()
+    }
+
+    fn session_account(&self, name: &str, token: &str) -> rusqlite::Result<Option<Account>> {
+        let (h, now) = (token_hash(token), unix_now());
+        let owner: Option<String> = self
+            .db
+            .query_row("SELECT name FROM sessions WHERE hash = ?1 AND name = ?2 AND last_used >= ?3", params![h, name, now - SESSION_IDLE_DAYS * 86_400], |r| r.get(0))
+            .optional()?;
+        let Some(owner) = owner else { return Ok(None) };
+        self.db.execute("UPDATE sessions SET last_used = ?2 WHERE hash = ?1", params![h, now])?;
+        self.get(&owner)
     }
 
     pub fn set_field(&self, name: &str, field: &str, value: &str) -> Result<bool, String> {
@@ -382,7 +503,14 @@ impl Accounts {
         r.map(|n| n > 0).map_err(|e| e.to_string())
     }
 
-    fn check(&self, name: &str, password: &str) -> rusqlite::Result<Option<Result<Account, ()>>> {
+    /// `password` may be a session token when `secure` (it came over the launcher's encrypted connection).
+    fn check(&self, name: &str, password: &str, secure: bool) -> rusqlite::Result<Option<Result<Account, ()>>> {
+        if secure && is_token(password) {
+            if let Some(a) = self.session_account(name, password)? {
+                return Ok(Some(Ok(a)));
+            }
+            // otherwise it may be a password that merely looks like a token
+        }
         if password.len() > MAX_PASSWORD {
             return Ok(self.row(name)?.map(|_| Err(())));
         }
@@ -404,14 +532,16 @@ impl Accounts {
         self.db.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get::<_, i64>(0)).map(|n| n as usize)
     }
 
-    pub fn login(&self, name: &str, password: &str, auto_register: bool) -> Login {
-        match self.check(name, password) {
+    /// A game login. `secure`: over the launcher's encrypted connection, where `password` may be a session token.
+    pub fn login(&self, name: &str, password: &str, auto_register: bool, secure: bool) -> Login {
+        match self.check(name, password, secure) {
             Ok(Some(Ok(a))) => {
                 let _ = self.db.execute("UPDATE accounts SET last_login = strftime('%s','now') WHERE name = ?1", params![a.name]);
                 Login::Ok(a)
             }
             Ok(Some(Err(()))) => Login::WrongPassword,
-            Ok(None) if auto_register && self.count().is_ok_and(|n| n < MAX_ACCOUNTS) => match self.create(name, password, None) {
+            // a token never creates an account
+            Ok(None) if auto_register && !(secure && is_token(password)) && self.count().is_ok_and(|n| n < MAX_ACCOUNTS) => match self.create(name, password, None) {
                 Ok(a) => Login::Created(a),
                 Err(_) => Login::Unknown,
             },
@@ -423,10 +553,11 @@ impl Accounts {
         }
     }
 
-    /// A player chooses their own symbol (with their password). Never creates an account.
-    pub fn set_symbol(&self, name: &str, password: &str, wanted: &str) -> SetSymbol {
+    /// A player chooses their own symbol (with their password, or a session token when `secure`). Never creates an
+    /// account.
+    pub fn set_symbol(&self, name: &str, password: &str, wanted: &str, secure: bool) -> SetSymbol {
         let Some(new) = symbol::canonical(wanted.as_bytes()) else { return SetSymbol::Invalid };
-        let a = match self.check(name, password) {
+        let a = match self.check(name, password, secure) {
             Ok(Some(Ok(a))) => a,
             Ok(_) => return SetSymbol::BadLogin,
             Err(e) => {
@@ -454,8 +585,8 @@ impl Accounts {
     }
 
     /// saveplayerdata.php. Returns false if the credentials are wrong.
-    pub fn save_spells(&self, name: &str, password: &str, spell_data: &str) -> bool {
-        match self.check(name, password) {
+    pub fn save_spells(&self, name: &str, password: &str, spell_data: &str, secure: bool) -> bool {
+        match self.check(name, password, secure) {
             Ok(Some(Ok(a))) => {
                 // the game sends e.g. "2.,6,19,18"; it is echoed back in the login reply, so keep it short and clean
                 let clean: String = spell_data.chars().filter(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | ';' | '-')).take(256).collect();
@@ -507,37 +638,37 @@ mod tests {
         // store a 0.2-style hash
         let salt = "0123456789abcdef";
         a.db.execute("UPDATE accounts SET salt = ?2, hash = ?3 WHERE name = ?1", params!["Old", salt, legacy_hash(salt, "pw")]).unwrap();
-        assert!(matches!(a.login("Old", "nope", false), Login::WrongPassword));
-        assert!(matches!(a.login("Old", "pw", false), Login::Ok(_)));
+        assert!(matches!(a.login("Old", "nope", false, false), Login::WrongPassword));
+        assert!(matches!(a.login("Old", "pw", false, false), Login::Ok(_)));
         let (_, stored, _) = a.row("Old").unwrap().unwrap();
         assert!(stored.starts_with("pbkdf2-sha256$"), "{stored}");
-        assert!(matches!(a.login("Old", "pw", false), Login::Ok(_)), "still works after the upgrade");
+        assert!(matches!(a.login("Old", "pw", false, false), Login::Ok(_)), "still works after the upgrade");
         // limits on new accounts
         assert!(a.create("x".repeat(MAX_NEW_NAME + 1).as_str(), "pw", None).is_err());
         assert!(a.create(" padded", "pw", None).is_err());
         assert!(a.create("Long", &"p".repeat(MAX_PASSWORD + 1), None).is_err());
-        assert!(matches!(a.login("Old", &"p".repeat(MAX_PASSWORD + 1), false), Login::WrongPassword));
+        assert!(matches!(a.login("Old", &"p".repeat(MAX_PASSWORD + 1), false, false), Login::WrongPassword));
         // spell data is reduced to what the game sends
-        assert!(a.save_spells("Old", "pw", "2.,6,19,18\r\nEvil"));
+        assert!(a.save_spells("Old", "pw", "2.,6,19,18\r\nEvil", false));
         assert_eq!(a.get("Old").unwrap().unwrap().spell_data, "2.,6,19,18");
     }
 
     #[test]
     fn login_flow() {
         let a = Accounts::in_memory().unwrap();
-        assert_eq!(a.login("deer", "pw", false), Login::Unknown);
+        assert_eq!(a.login("deer", "pw", false, false), Login::Unknown);
         assert_eq!(Login::Unknown.response(), "Please register.\n");
         let acc = a.create("Deer", "pw", Some("FTiy")).unwrap();
         assert_eq!(acc.symbol, "FTiy");
         assert!(a.create("deer", "x", None).is_err(), "names are case-insensitive");
         assert!(a.create("other", "x", Some("FTiy")).is_err(), "symbols are unique");
-        assert_eq!(a.login("deer", "nope", false), Login::WrongPassword);
-        match a.login("DEER", "pw", false) {
+        assert_eq!(a.login("deer", "nope", false, false), Login::WrongPassword);
+        match a.login("DEER", "pw", false, false) {
             Login::Ok(x) => assert_eq!(Login::Ok(x).response(), "FTiy\n4\n0,0,0,0\n0\n"),
             l => panic!("{l:?}"),
         }
-        assert!(a.save_spells("deer", "pw", "2.,6,19,18"));
-        assert!(!a.save_spells("deer", "bad", "1,1,1,1"));
+        assert!(a.save_spells("deer", "pw", "2.,6,19,18", false));
+        assert!(!a.save_spells("deer", "bad", "1,1,1,1", false));
         assert_eq!(a.get("deer").unwrap().unwrap().spell_data, "2.,6,19,18");
         assert!(!a.get("deer").unwrap().unwrap().admin, "accounts start as non-admin");
         assert!(a.set_admin("deer", true).unwrap());
@@ -546,7 +677,7 @@ mod tests {
         a.world_save("ab", "graves", b"y\0").unwrap();
         assert_eq!(a.world_load().unwrap(), vec![("ab".to_string(), b"y\0".to_vec())]);
         assert!(a.set_password("deer", "new").unwrap());
-        assert_eq!(a.login("deer", "pw", false), Login::WrongPassword);
+        assert_eq!(a.login("deer", "pw", false, false), Login::WrongPassword);
     }
 
     #[test]
@@ -568,13 +699,13 @@ mod tests {
     #[test]
     fn auto_register_and_symbols() {
         let a = Accounts::in_memory().unwrap();
-        match a.login("newbie", "secret", true) {
+        match a.login("newbie", "secret", true, false) {
             Login::Created(x) => assert!(valid_symbol(&x.symbol) && x.symbol.len() == 4),
             l => panic!("{l:?}"),
         }
-        assert!(matches!(a.login("newbie", "secret", true), Login::Ok(_)));
-        assert_eq!(a.login("newbie", "wrong", true), Login::WrongPassword);
-        assert_eq!(a.login("x", "", true), Login::Unknown, "no account without a password");
+        assert!(matches!(a.login("newbie", "secret", true, false), Login::Ok(_)));
+        assert_eq!(a.login("newbie", "wrong", true, false), Login::WrongPassword);
+        assert_eq!(a.login("x", "", true, false), Login::Unknown, "no account without a password");
         let syms: std::collections::HashSet<String> = (0..50).map(|i| a.create(&format!("p{i}"), "x", None).unwrap().symbol).collect();
         assert_eq!(syms.len(), 50);
         assert!(syms.iter().all(|s| valid_symbol(s) && s.len() == 4), "random symbols are drawable, glyph set 1");
@@ -597,12 +728,12 @@ mod tests {
         a.create("Stag", "pw", Some("CSgv")).unwrap();
         for s in ["AQet", "1AQet", "2BRfu"] {
             assert!(a.set_field("Stag", "symbol", s).is_err(), "console set {s}");
-            assert!(matches!(a.set_symbol("Stag", "pw", s), SetSymbol::Taken(_)), "player set {s}");
+            assert!(matches!(a.set_symbol("Stag", "pw", s, false), SetSymbol::Taken(_)), "player set {s}");
         }
         // the database itself refuses a duplicate, whatever the code above does
         assert!(a.db.execute("UPDATE accounts SET symbol = 'AQet' WHERE name = 'Stag'", []).is_err());
         // another glyph set draws other glyphs: a different symbol
-        assert!(matches!(a.set_symbol("Stag", "pw", "3AQet"), SetSymbol::Changed { .. }));
+        assert!(matches!(a.set_symbol("Stag", "pw", "3AQet", false), SetSymbol::Changed { .. }));
         // random symbols for many new accounts never repeat one in use
         for i in 0..300 {
             a.create(&format!("r{i}"), "pw", None).unwrap();
@@ -617,21 +748,21 @@ mod tests {
         let a = Accounts::in_memory().unwrap();
         a.create("Deer", "pw", Some("AQet")).unwrap();
         a.create("Fawn", "pw2", Some("BRfu")).unwrap();
-        assert_eq!(a.set_symbol("deer", "pw", "1Ods7"), SetSymbol::Changed { old: "AQet".into(), new: "Ods7".into() });
-        assert_eq!(a.login("Deer", "pw", false).response(), "Ods7\n4\n0,0,0,0\n0\n");
-        assert_eq!(a.set_symbol("Deer", "pw", "Ods7"), SetSymbol::Unchanged("Ods7".into()));
-        assert_eq!(a.set_symbol("Deer", "pw", "3Ods7"), SetSymbol::Changed { old: "Ods7".into(), new: "3Ods7".into() });
-        assert_eq!(a.login("Deer", "pw", false).response(), "3Ods7\n4\n0,0,0,0\n0\n", "5 characters: the client accepts 4 or 5");
+        assert_eq!(a.set_symbol("deer", "pw", "1Ods7", false), SetSymbol::Changed { old: "AQet".into(), new: "Ods7".into() });
+        assert_eq!(a.login("Deer", "pw", false, false).response(), "Ods7\n4\n0,0,0,0\n0\n");
+        assert_eq!(a.set_symbol("Deer", "pw", "Ods7", false), SetSymbol::Unchanged("Ods7".into()));
+        assert_eq!(a.set_symbol("Deer", "pw", "3Ods7", false), SetSymbol::Changed { old: "Ods7".into(), new: "3Ods7".into() });
+        assert_eq!(a.login("Deer", "pw", false, false).response(), "3Ods7\n4\n0,0,0,0\n0\n", "5 characters: the client accepts 4 or 5");
         // someone else's (in any spelling), wrong password, unknown name, bad format: nothing changes
-        assert_eq!(a.set_symbol("Deer", "pw", "1BRfu"), SetSymbol::Taken("BRfu".into()));
-        assert_eq!(a.set_symbol("Deer", "nope", "CSgv"), SetSymbol::BadLogin);
-        assert_eq!(a.set_symbol("Nobody", "pw", "CSgv"), SetSymbol::BadLogin);
-        assert_eq!(a.set_symbol("Deer", "pw", "zzzz"), SetSymbol::Invalid);
-        assert_eq!(a.set_symbol("Deer", "pw", "5CSgv"), SetSymbol::Invalid);
-        assert_eq!(a.set_symbol("Deer", "pw", "CSgv\r\nx"), SetSymbol::Invalid);
+        assert_eq!(a.set_symbol("Deer", "pw", "1BRfu", false), SetSymbol::Taken("BRfu".into()));
+        assert_eq!(a.set_symbol("Deer", "nope", "CSgv", false), SetSymbol::BadLogin);
+        assert_eq!(a.set_symbol("Nobody", "pw", "CSgv", false), SetSymbol::BadLogin);
+        assert_eq!(a.set_symbol("Deer", "pw", "zzzz", false), SetSymbol::Invalid);
+        assert_eq!(a.set_symbol("Deer", "pw", "5CSgv", false), SetSymbol::Invalid);
+        assert_eq!(a.set_symbol("Deer", "pw", "CSgv\r\nx", false), SetSymbol::Invalid);
         assert_eq!(a.get("deer").unwrap().unwrap().symbol, "3Ods7");
         // the freed symbol can be taken by someone else
-        assert!(matches!(a.set_symbol("Fawn", "pw2", "AQet"), SetSymbol::Changed { .. }));
+        assert!(matches!(a.set_symbol("Fawn", "pw2", "AQet", false), SetSymbol::Changed { .. }));
         // the console's `account set <name> symbol` follows the same rules
         assert!(a.set_field("Fawn", "symbol", "zzzz").is_err());
         assert!(a.set_field("Fawn", "symbol", "3Ods7").is_err(), "taken");
@@ -639,7 +770,68 @@ mod tests {
         assert_eq!(a.get("fawn").unwrap().unwrap().symbol, "AQet");
         // an account whose old symbol isn't drawable (made before 0.5.0) still logs in with it
         a.db.execute("UPDATE accounts SET symbol = 'WxYz' WHERE name = 'Fawn'", []).unwrap();
-        assert_eq!(a.login("Fawn", "pw2", false).response(), "WxYz\n4\n0,0,0,0\n0\n");
-        assert!(matches!(a.set_symbol("Fawn", "pw2", "AQet"), SetSymbol::Changed { .. }));
+        assert_eq!(a.login("Fawn", "pw2", false, false).response(), "WxYz\n4\n0,0,0,0\n0\n");
+        assert!(matches!(a.set_symbol("Fawn", "pw2", "AQet", false), SetSymbol::Changed { .. }));
+    }
+
+    #[test]
+    fn launcher_sessions() {
+        let a = Accounts::in_memory().unwrap();
+        a.create("Deer", "pw", Some("AQet")).unwrap();
+        a.create("Fawn", "pw2", Some("BRfu")).unwrap();
+        assert_eq!(a.open_session("Deer", "nope", true), Session::WrongPassword);
+        assert_eq!(a.open_session("Nobody", "pw", false), Session::Unknown);
+        let Session::Opened { token, account, created: false } = a.open_session("deer", "pw", false) else { panic!() };
+        assert_eq!(account.name, "Deer");
+        assert!(is_token(&token) && token.len() == 52);
+        let Session::Opened { token: other, .. } = a.open_session("Deer", "pw", false) else { panic!() };
+        assert_ne!(token, other, "every login gets its own token");
+        // the token only stands in for the password on the encrypted connection
+        assert!(matches!(a.login("Deer", &token, false, true), Login::Ok(_)));
+        assert!(matches!(a.login("DEER", &token, false, true), Login::Ok(_)), "names are case-insensitive");
+        assert_eq!(a.login("Deer", &token, false, false), Login::WrongPassword, "never over plain HTTP");
+        assert_eq!(a.login("Fawn", &token, false, true), Login::WrongPassword, "only for its own account");
+        assert!(a.save_spells("Deer", &token, "1,2,3,4", true));
+        assert!(!a.save_spells("Deer", &token, "1,2,3,4", false));
+        assert!(matches!(a.set_symbol("Deer", &token, "CSgv", true), SetSymbol::Changed { .. }));
+        assert_eq!(a.set_symbol("Deer", &token, "AQet", false), SetSymbol::BadLogin);
+        // the password still works too
+        assert!(matches!(a.login("Deer", "pw", false, true), Login::Ok(_)));
+        // a made-up token never logs in, and never registers an account
+        let fake = format!("{TOKEN_PREFIX}{}", "ab".repeat(24));
+        assert_eq!(a.login("Deer", &fake, true, true), Login::WrongPassword);
+        assert_eq!(a.login("Stag", &fake, true, true), Login::Unknown);
+        assert!(a.get("Stag").unwrap().is_none());
+        // no plaintext token in the database
+        let stored: Vec<String> = a.db.prepare("SELECT hash FROM sessions").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+        assert!(stored.iter().all(|h| h.len() == 64 && !h.contains(&token[4..])));
+        // logging out ends that session only
+        assert!(!a.close_session("Fawn", &token), "someone else's name");
+        assert!(a.close_session("Deer", &token));
+        assert_eq!(a.login("Deer", &token, false, true), Login::WrongPassword);
+        assert!(matches!(a.login("Deer", &other, false, true), Login::Ok(_)));
+        // a new password logs out every launcher
+        a.set_password("Deer", "new").unwrap();
+        assert_eq!(a.login("Deer", &other, false, true), Login::WrongPassword);
+        assert_eq!(a.session_count("Deer"), 0);
+        // at most MAX_SESSIONS per account; the oldest go
+        let tokens: Vec<String> = (0..MAX_SESSIONS + 2)
+            .map(|i| {
+                let Session::Opened { token, .. } = a.open_session("Deer", "new", false) else { panic!() };
+                a.db.execute("UPDATE sessions SET last_used = last_used + ?2 WHERE hash = ?1", params![token_hash(&token), i as i64]).unwrap();
+                token
+            })
+            .collect();
+        assert_eq!(a.session_count("Deer"), MAX_SESSIONS);
+        assert_eq!(a.login("Deer", &tokens[0], false, true), Login::WrongPassword, "the oldest was dropped");
+        assert!(matches!(a.login("Deer", tokens.last().unwrap(), false, true), Login::Ok(_)));
+        // unused for SESSION_IDLE_DAYS: expired
+        a.db.execute("UPDATE sessions SET last_used = last_used - ?1", params![SESSION_IDLE_DAYS * 86_400 + 60]).unwrap();
+        assert_eq!(a.login("Deer", tokens.last().unwrap(), false, true), Login::WrongPassword);
+        // launcher login may register like a game login
+        assert!(matches!(a.open_session("Newbie", "pw", true), Session::Opened { created: true, .. }));
+        // deleting an account removes its sessions
+        a.delete("Newbie").unwrap();
+        assert_eq!(a.session_count("Newbie"), 0);
     }
 }

@@ -33,12 +33,32 @@ GET, on a keep-alive connection. Order and role:
 | `News.cgr` | news panel |
 | `register/ticket.txt` | festival/event ticket (5 CRLF lines), read at login |
 
-Without the two patch files the client never sends UDP. Deermuda-Client-Patcher points the client at a server of
+Without the two patch files the client never sends UDP. Deermuda-Client-Launcher points the client at a server of
 your choice and keeps local copies of these files on the player's PC, so the server only sees the login and the game
 traffic. Deermuda does not ship these files (see README, "Third-party content").
 
 Login endpoints: `register/logingetdata.php?name=..&pass=..` and `register/saveplayerdata.php` (section 6).
 "Connect" without logging in plays as a guest. [cli]
+
+The client's web requests are plain HTTP only (no TLS in the client at all) [cli]. Deermuda-Client-Launcher points
+the client's web address at a bridge on the player's own PC (`http://127.0.0.77`, port 80) and the DirectPlay
+address at the server. The bridge forwards only `/TheEndlessForest/` GET/HEAD requests to the server over TLS 1.3,
+replacing the `pass=` value with a session token (also in the cache check's `.php_name=..&pass=..` form).
+
+**Deermuda's own endpoints** (not the game's; same port, `POST`, `application/x-www-form-urlencoded`, `text/plain`
+answers, HTTP status says what happened):
+| Path | Form | Answer |
+|---|---|---|
+| `/deermuda/session` (TLS only) | `name`, `pass` | 200 `token=dmt_..\nname=..\nsymbol=..\n`; 403 wrong login; 429 locked out |
+| `/deermuda/session` (TLS only) | `name`, `token` | 200 the same lines (session still open); 403 ended |
+| `/deermuda/logout` (TLS only) | `name`, `token` | 200 |
+| `/deermuda/symbol` (TLS only) | `name`, `pass` (the password or the token), `symbol` | 200; 400 not drawable; 403 wrong login or off; 409 taken; 429 |
+
+**TLS:** 1.3 only, the only way to log in; told apart from plain HTTP by the first byte (`0x16`). Over plain HTTP the
+game's login and spell-saving endpoints answer `Log in with Deermuda-Client-Launcher.` without checking anything, and
+Deermuda's own endpoints answer 403. The server's Ed25519 key is sent as a raw
+public key (RFC 7250, a `SubjectPublicKeyInfo` instead of a certificate). Fingerprint: `SHA256:` + unpadded standard
+base64 of SHA-256 over the SPKI DER (as `deermuda fingerprint` prints it); the launcher pins it per address.
 
 ## 2. `.cgr` files [cli]
 
