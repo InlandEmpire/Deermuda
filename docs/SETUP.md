@@ -14,6 +14,10 @@ Each play session:
    - Accounts live in `deermuda-accounts.sqlite`. By default the first login with a new name creates the account with a
      random symbol (`[accounts] auto_register`). Manage them with
      `.\target\release\deermuda.exe account list | add <name> <pass> [symbol] | passwd | set | del`.
+   - Symbols (pictograms) are unique per account and made of one character from each group `A-O`, `P-Z`/`a-d`,
+     `e-s`, `t-z`/`0-7` (e.g. `AQet`), optionally with the glyph set `2`, `3` or `4` in front (`2AQet`). Players
+     can choose theirs with Deermuda-Client-Patcher's "Set symbol" (account name and password); turn that off
+     with `[accounts] custom_symbols = false`.
    - The server reads the login variable table from the game's `engine\network\Common\networkValues.cgr`
      (read-only; `[game] dir` if the game is installed elsewhere). Without it logins stay guests.
 3. Ctrl+C in the server window disconnects everyone cleanly.

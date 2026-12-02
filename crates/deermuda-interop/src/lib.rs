@@ -94,6 +94,44 @@ pub mod login {
     pub const NO_TICKET: &str = "0";
 }
 
+/// A player's symbol (the pictogram other players see): an optional glyph-set digit, then four characters, each
+/// from its own range. The client accepts a login whose symbol row is 4 or 5 characters long.
+pub mod symbol {
+    /// Optional first character: which generation (set) of glyphs is drawn. Without it, generation 1.
+    pub const GENERATIONS: &[u8] = b"1234";
+    /// The characters with a glyph, for each of the four positions.
+    pub const POSITIONS: [&[u8]; 4] = [b"ABCDEFGHIJKLMNO", b"PQRSTUVWXYZabcd", b"efghijklmnopqrs", b"tuvwxyz01234567"];
+
+    /// The four glyph characters and the generation (1-4), if `s` is a symbol the client can draw.
+    pub fn parse(s: &[u8]) -> Option<(u8, [u8; 4])> {
+        let (generation, glyphs) = match s {
+            [g, rest @ ..] if rest.len() == 4 && GENERATIONS.contains(g) => (g - b'0', rest),
+            _ if s.len() == 4 => (1, s),
+            _ => return None,
+        };
+        let ok = glyphs.iter().zip(POSITIONS).all(|(c, set)| set.contains(c));
+        ok.then(|| (generation, [glyphs[0], glyphs[1], glyphs[2], glyphs[3]]))
+    }
+
+    pub fn is_valid(s: &[u8]) -> bool {
+        parse(s).is_some()
+    }
+
+    /// The shortest spelling of a valid symbol: generation 1 is the default, so `1ABCD` is `ABCD`.
+    pub fn canonical(s: &[u8]) -> Option<String> {
+        let (g, glyphs) = parse(s)?;
+        let glyphs = String::from_utf8_lossy(&glyphs).into_owned();
+        Some(if g == 1 { glyphs } else { format!("{g}{glyphs}") })
+    }
+
+    /// How to write a symbol, for messages.
+    pub const FORMAT_HELP: &str = "a symbol is 4 characters, one from each group: A-O, then P-Z or a-d, then e-s, then t-z or 0-7 \
+         (e.g. AQet); a glyph set 2, 3 or 4 may come first (e.g. 2AQet)";
+
+    /// How many different symbols exist per glyph set.
+    pub const PER_GENERATION: usize = 15 * 15 * 15 * 15;
+}
+
 /// The HTTP side: paths a patched client requests from the server it was pointed at.
 pub mod web {
     /// Folder the client's paths start with.
@@ -177,5 +215,31 @@ mod tests {
         assert!(powers::POWERS.iter().enumerate().all(|(i, p)| p.id as usize == i + 1));
         assert!(web::LOGIN_SCRIPTS.iter().all(|s| s.ends_with(".php")));
         assert_eq!(session::APP_GUID[0..4], 0x8E494221u32.to_le_bytes());
+        assert!(symbol::POSITIONS.iter().all(|p| p.len() == 15));
+        // the four position ranges don't overlap, and the first position has no digits (so a leading digit is
+        // always the glyph set)
+        assert!(!symbol::POSITIONS[0].iter().any(u8::is_ascii_digit));
+        let all: Vec<u8> = symbol::POSITIONS.concat();
+        let mut dedup = all.clone();
+        dedup.sort();
+        dedup.dedup();
+        assert_eq!(dedup.len(), 60);
+        assert_eq!(symbol::PER_GENERATION, 15usize.pow(4));
+    }
+
+    #[test]
+    fn symbols() {
+        use symbol::*;
+        for ok in ["AQet", "Ods7", "APet", "1AQet", "2AQet", "3Ods7", "4APe0", "NPft", "FTiy"] {
+            assert!(is_valid(ok.as_bytes()), "{ok}");
+        }
+        for bad in ["", "AQe", "AQetx", "aQet", "PQet", "AAet", "AQtt", "AQee", "AQe8", "OdS7", "5AQet", "0AQet", "12AQet", "AQe ", "AQ\u{e9}t", "1AQe", "AQet\r"] {
+            assert!(!is_valid(bad.as_bytes()), "{bad:?}");
+        }
+        assert_eq!(canonical(b"1AQet").as_deref(), Some("AQet"));
+        assert_eq!(canonical(b"AQet").as_deref(), Some("AQet"));
+        assert_eq!(canonical(b"3AQet").as_deref(), Some("3AQet"));
+        assert_eq!(canonical(b"zzzz"), None);
+        assert_eq!(parse(b"4Ods7"), Some((4, *b"Ods7")));
     }
 }

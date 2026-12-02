@@ -9,7 +9,7 @@ Status: written for a Linux host with Docker Engine + Compose, or Podman (Fedora
   - registration, login and the login lockout;
   - dropping a client that never finishes its request;
   - no passwords in the log.
-- **Not yet tried:** Docker Engine with Compose, the Quadlet service unit, and the "Behind nginx" setups. The 0.4.1
+- **Not yet tried:** Docker Engine with Compose, the Quadlet service unit, and the "Behind nginx" setups. The 0.4.0
   rename changed only names in these files.
 
 Please report the output of the first build if it fails. Read [SECURITY.md](SECURITY.md) before opening ports.
@@ -78,7 +78,7 @@ podman unshare chown -R 10001:10001 ~/Deermuda/docker-data
 **3. Build the image** (it downloads the Rust image and the crates, and takes a few minutes):
 ```sh
 cd ~/Deermuda
-podman build -t deermuda:0.4.1 .
+podman build -t deermuda:0.5.0 .
 ```
 
 **4. First run, in the foreground with the console.** Type `help`; Ctrl+C stops it:
@@ -88,7 +88,7 @@ podman run --rm -it --name deermuda --init \
   -v ~/Deermuda/docker-data:/data:Z \
   --read-only --tmpfs /tmp:size=16m --cap-drop=all --security-opt no-new-privileges \
   --memory=512m --cpus=1 --pids-limit=64 --ulimit nofile=4096:4096 \
-  localhost/deermuda:0.4.1
+  localhost/deermuda:0.5.0
 ```
 Expect `network variables loaded from the game's networkValues.cgr` and `console ready`. If it stops with
 `cannot read networkValues.cgr`, check step 2 (the path and the `chown`).
@@ -117,16 +117,19 @@ Stop with `systemctl --user stop deermuda`.
 **Managing it while it runs as a service:**
 - Accounts: `podman exec deermuda deermuda account list --db /data/deermuda-accounts.sqlite`. `add`, `passwd`, `set`,
   `admin` and `del` work the same way.
+- Players choosing their own symbol (Deermuda-Client-Patcher's "Set symbol") is on by default. To switch it off, add
+  `-e DEERMUDA_CUSTOM_SYMBOLS=false` to the `podman run` command, or uncomment `Environment=DEERMUDA_CUSTOM_SYMBOLS=false`
+  in the unit. The patcher then tells players that this server doesn't allow it. Symbols stay unique either way.
 - The interactive console (`who`, `kick`, `power ...`) needs a terminal, which a systemd service doesn't have. For
   a session with the console, stop the service and run step 4 with `-dit` instead of `--rm -it`. Then use
   `podman attach deermuda`, and detach with Ctrl+P, Ctrl+Q.
-- Updating: `git pull`, `podman build -t deermuda:0.4.1 .`, `systemctl --user restart deermuda`. If the
+- Updating: `git pull`, `podman build -t deermuda:0.5.0 .`, `systemctl --user restart deermuda`. If the
   version number changed, also update `Image=` in the unit and the tag.
 
 ### Behind nginx (port 80 already used by a web server on the same machine)
 Skip this if nothing else uses port 80: Deermuda on port 80 itself (step 0 and steps 4–6 above) needs no nginx.
 If nginx already listens on port 80, Deermuda can't take it. Instead, nginx passes only the game's paths
-(`/TheEndlessForest/...`) to Deermuda on a port that only this machine can reach. Your other sites and services
+(`/TheEndlessForest/...`, plus the patcher's `/deermuda/symbol`) to Deermuda on a port that only this machine can reach. Your other sites and services
 (Matrix, Rails, cloudflared) keep working.
 
 Do steps 1–3 above first (code, game file, build). Skip step 0. Then:
@@ -167,12 +170,12 @@ podman run -dit --name deermuda --init \
   -v "$PWD/docker-data:/data:Z" \
   --read-only --tmpfs /tmp:size=16m --cap-drop=all --security-opt no-new-privileges \
   --memory=512m --cpus=1 --pids-limit=64 --ulimit nofile=4096:4096 \
-  localhost/deermuda:0.4.1
+  localhost/deermuda:0.5.0
 podman logs deermuda
 curl -i http://127.0.0.1:8857/TheEndlessForest/
 ```
 The log should show `network variables loaded ...` and `console ready`. curl should get `404` with
-`X-Deermuda: 0.4.1`. `-dit` keeps it running in the background with its console: `podman attach deermuda`,
+`X-Deermuda: 0.5.0`. `-dit` keeps it running in the background with its console: `podman attach deermuda`,
 then detach with Ctrl+P, Ctrl+Q. To run it as a service instead (step 6 above), use the two commented
 "behind nginx" lines in the copied unit in place of `PublishPort=80:8080/tcp`.
 
@@ -195,10 +198,22 @@ server {
         proxy_read_timeout 30s;
         client_max_body_size 1k;
     }
+    # Deermuda-Client-Patcher's "Set symbol" (players choosing their symbol; a small POST form)
+    location = /deermuda/symbol {
+        proxy_pass http://127.0.0.1:8857;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_read_timeout 30s;
+        client_max_body_size 1k;
+    }
     location / { return 404; }
 }
 ```
-No HTTPS, no redirect to HTTPS: the 2012 client only speaks plain HTTP.
+No HTTPS, no redirect to HTTPS: the 2012 client only speaks plain HTTP. Without the `/deermuda/symbol` block
+everything else works, but the patcher's "Set symbol" reports that the server didn't answer as a Deermuda server.
 
 **5. Let nginx reach Deermuda, then reload nginx:**
 ```sh
@@ -214,7 +229,7 @@ request from outside:
 ```sh
 curl -i -H "Host: YOUR_ADDRESS" "http://$(hostname -I | cut -d' ' -f1)/TheEndlessForest/"
 ```
-Expect the same `404` with `X-Deermuda: 0.4.1`. A 404 without that header, or `Empty reply from server`, means
+Expect the same `404` with `X-Deermuda: 0.5.0`. A 404 without that header, or `Empty reply from server`, means
 another block answered: `server_name` doesn't match what you put after `Host:`.
 
 **7. Firewall and router:**
@@ -230,7 +245,7 @@ outside your network (see the hairpin note under Troubleshooting):
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\check-server.ps1 -Server YOUR_ADDRESS
 ```
-It should report `deermuda 0.4.1 behind nginx` and that the game server answered.
+It should report `deermuda 0.5.0 behind nginx` and that the game server answered.
 
 **9. Check that the server sees real client addresses.** Watch `podman logs -f deermuda` while someone logs in.
 Each request should show `client=<player's IP> via=...`. If it shows `peer=<something>` without `client=`, the
@@ -272,7 +287,7 @@ podman run -dit --name deermuda --init \
   -v "$PWD/docker-data:/data:Z" \
   --read-only --tmpfs /tmp:size=16m --cap-drop=all --security-opt no-new-privileges \
   --memory=512m --cpus=1 --pids-limit=64 --ulimit nofile=4096:4096 \
-  localhost/deermuda:0.4.1
+  localhost/deermuda:0.5.0
 curl -i http://GATEWAY:8857/TheEndlessForest/
 ```
 - **Why a whole subnet is trusted:** nginx's container gets a new address when it restarts, so Deermuda trusts
@@ -283,7 +298,7 @@ curl -i http://GATEWAY:8857/TheEndlessForest/
   `Environment=DEERMUDA_TRUSTED_PROXIES=SUBNET`.
 - **If nginx's network is recreated** (`docker compose down` and `up`), restart Deermuda afterwards.
 
-**c. The nginx block** (instead of step 4): it is the same block, with `proxy_pass http://GATEWAY:8857;`. It goes
+**c. The nginx block** (instead of step 4): it is the same block, with `proxy_pass http://GATEWAY:8857;` in both locations. It goes
 where your container's nginx reads site configs. `grep -rl server_name ~/nginx` lists the files with your sites:
 - **Separate files in a folder:** put `deermuda.conf` in that folder.
 - **All sites in one `nginx.conf`:** paste the block inside its `http { ... }` section, after the `}` that ends

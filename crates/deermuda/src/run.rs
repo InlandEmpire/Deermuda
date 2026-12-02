@@ -90,7 +90,14 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         }
         let a = Accounts::open(&cfg.accounts.db).map_err(|e| format!("cannot open {}: {e}", cfg.accounts.db.display()))?;
         let n = a.list().map(|l| l.len()).unwrap_or(0);
-        info!("database: {} ({} accounts, auto-register {})", cfg.accounts.db.display(), n, if cfg.accounts.auto_register { "on" } else { "off" });
+        let onoff = |b: bool| if b { "on" } else { "off" };
+        info!(
+            "database: {} ({} accounts, auto-register {}, players choosing their symbol {})",
+            cfg.accounts.db.display(),
+            n,
+            onoff(cfg.accounts.auto_register),
+            onoff(cfg.accounts.custom_symbols)
+        );
         Some(Arc::new(Mutex::new(a)))
     } else {
         None
@@ -102,6 +109,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         let l = TcpListener::bind(&cfg.http.bind).await.map_err(|e| format!("cannot bind HTTP {}: {e}", cfg.http.bind))?;
         info!("HTTP (login) on {}", cfg.http.bind);
         let mut site = crate::http::Site::new(accounts.clone(), cfg.accounts.auto_register);
+        site.custom_symbols = cfg.accounts.custom_symbols;
         for p in &cfg.http.trusted_proxies {
             match p.parse::<crate::http::Proxy>() {
                 Ok(proxy) => site.trusted_proxies.push(proxy),

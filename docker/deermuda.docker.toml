@@ -37,6 +37,9 @@ db = "/data/deermuda-accounts.sqlite"
 # Anyone who can reach the server may create an account by logging in with a new name (limited per address
 # and per hour). Set false to only allow accounts made with `account add` in the console.
 auto_register = true
+# Players may choose their own symbol with Deermuda-Client-Patcher (account name + password). Usually switched with
+# the DEERMUDA_CUSTOM_SYMBOLS environment variable instead (true/false, docs/DOCKER.md).
+custom_symbols = true
 
 [game]
 # Only engine/network/Common/networkValues.cgr is read: copy that one file from your game install to

@@ -42,6 +42,9 @@ db = "deermuda-accounts.sqlite"
 # Logging in with a name that doesn't exist yet creates it (random symbol). Set false to use only accounts
 # made with `deermuda account add`.
 auto_register = true
+# Players may choose their own symbol (pictogram) with Deermuda-Client-Patcher's "Set symbol", using their account
+# name and password. Set false to keep the symbols the server hands out (the patcher then says so).
+custom_symbols = true
 
 [game]
 # Read-only: the server reads the network variable table from engine\network\Common\networkValues.cgr.

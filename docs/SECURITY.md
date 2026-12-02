@@ -56,8 +56,19 @@ console (stdin; `docker attach`).
   a client can't pick its own address. A whole network may be trusted (for nginx in a Docker container, whose address
   changes), but only a private one (10.x, 172.16–31.x, 192.168.x, 127.x, fc00::/7). The server refuses to start
   with a public network or `0.0.0.0/0`. Everyone else's headers are ignored.
-- **Methods and paths:** only GET and HEAD, and only the login and spell-saving endpoints. No files are served;
-  every other path is a 404.
+- **Methods and paths:** GET and HEAD for the login and spell-saving endpoints, POST only for
+  `/deermuda/symbol` (below). No files are served; every other path is a 404.
+- **Request bodies:** at most 1 KB, and they must arrive within the same 20 s as the head. Chunked bodies,
+  conflicting or malformed lengths are refused and the connection is closed.
+- **Players choosing their symbol** (`/deermuda/symbol`, Deermuda-Client-Patcher's "Set symbol"):
+  - needs the account's password, checked like a login; failed tries count toward the same lockout;
+  - never creates an account, and gives the same answer for an unknown name as for a wrong password;
+  - accepts only symbols the game can draw, and only if no other account has that symbol;
+  - can be switched off (`[accounts] custom_symbols = false` or `DEERMUDA_CUSTOM_SYMBOLS=false`);
+  - the body (with the password) is never logged.
+- **Unique symbols:** the database refuses two accounts with the same symbol, and `AQet` and `1AQet` count as the
+  same. A symbol-like text (4-5 letters or digits) is only shown in game after a web login for it, so nobody can
+  wear someone else's symbol.
 - **Brute force.** After 30 failed logins in 15 minutes, from one address or for one account name, the server
   answers "Wrong password." without checking. One real login makes 3 requests, so that is about 10 tries.
   Side effect: someone can lock an account name for 15 minutes by failing on purpose.

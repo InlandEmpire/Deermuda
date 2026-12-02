@@ -849,10 +849,11 @@ impl Q3dServer {
             if let Some(lv) = &self.login {
                 if let Some(row) = guid.and_then(|g| lv.password_rows.get(&g)).copied() {
                     if let Some(sym) = client_based_login(&value) {
-                        // a real symbol (4 letters) must come from a web login; other texts (guest replies) can't
-                        // impersonate anyone
+                        // anything that could be a symbol (4 characters, or a glyph-set digit and 4, letters and
+                        // digits; also symbols from before 0.5.0 that the game can't draw) must come from a web
+                        // login; other texts (guest replies) can't impersonate anyone
                         let s: &[u8] = sym.strip_suffix(b"\r").unwrap_or(&sym);
-                        let looks_like_symbol = (4..=5).contains(&sym.len()) && s.len() == 4 && s.iter().all(|c| c.is_ascii_alphabetic());
+                        let looks_like_symbol = (4..=5).contains(&s.len()) && s.iter().all(|c| c.is_ascii_alphanumeric());
                         let ok = !looks_like_symbol || self.symbol_check.as_ref().is_none_or(|check| check(s));
                         if ok {
                             self.publish_symbol(row, &sym);
@@ -1280,6 +1281,11 @@ mod tests {
         // a claimed symbol without a web login is not published; a real one is
         write(&mut s, 0xA, ids[&pw1], b"ClientBasedLogin\r\nFake\0");
         assert!(to_b(&mut s).is_empty());
+        // also symbols with digits or a glyph-set digit in front (player-chosen ones)
+        for fake in [&b"ClientBasedLogin\r\nAQe7\0"[..], b"ClientBasedLogin\r\n2AQet\0", b"ClientBasedLogin\r\n2AQet\r\0", b"ClientBasedLogin\nFake\r\0"] {
+            write(&mut s, 0xA, ids[&pw1], fake);
+            assert!(to_b(&mut s).is_empty(), "{}", String::from_utf8_lossy(fake));
+        }
         write(&mut s, 0xA, ids[&pw1], b"ClientBasedLogin\r\nGooD\0");
         assert_eq!(to_b(&mut s), vec![(ids[&sym1], b"GooD\0".to_vec())]);
         // the client may not set its symbol itself, except back to the guest value

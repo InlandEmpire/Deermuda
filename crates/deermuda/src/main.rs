@@ -112,6 +112,16 @@ fn main() {
     if let Ok(list) = std::env::var("DEERMUDA_TRUSTED_PROXIES") {
         cfg.http.trusted_proxies = list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     }
+    // players choosing their own symbol: true/false (also 1/0, on/off, yes/no)
+    if let Ok(v) = std::env::var("DEERMUDA_CUSTOM_SYMBOLS") {
+        match deermuda::config::parse_switch(&v) {
+            Some(b) => cfg.accounts.custom_symbols = b,
+            None => {
+                eprintln!("DEERMUDA_CUSTOM_SYMBOLS={v:?}: use true or false");
+                std::process::exit(2);
+            }
+        }
+    }
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let log_file = Some(cfg.server.log_file.trim().to_string()).filter(|s| !s.is_empty());
     match log_file {

@@ -2,7 +2,8 @@
 //!
 //! The client logs in over plain HTTP: `register/logingetdata.php?name=<n>&pass=<p>`. The client reads the reply
 //! as rows split on `\n` (texts and defaults in `deermuda_interop::login`):
-//!   row 0: the player's 4-letter symbol (the login counts as correct iff its length is 4 or 5),
+//!   row 0: the player's symbol, 4 characters or a glyph-set digit and 4 characters (the login counts as correct
+//!          iff its length is 4 or 5; `deermuda_interop::symbol`),
 //!          or `Wrong password.` / `Please register.`
 //!   row 1: age (integer; 4 = adult, what every player had in the captured session)
 //!   row 2: spell data, entries split on `;`, columns `antlers,mask,skin,body`
@@ -15,6 +16,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 pub use deermuda_interop::login::{DEFAULT_AGE, DEFAULT_SPELLS, NO_TICKET};
+use deermuda_interop::symbol;
 
 /// The default database file name before 0.4.0.
 const LEGACY_DB: &str = "tef-accounts.sqlite";
@@ -173,21 +175,36 @@ fn random_u64() -> u64 {
     h.finish()
 }
 
-/// Symbols are drawn as text in the ID-symbol font; the real ones were 4 ASCII letters.
+/// A random symbol from the first glyph set: one character from each position's range
+/// (`deermuda_interop::symbol`).
 fn random_symbol() -> String {
-    const L: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let mut x = random_u64();
-    (0..4)
-        .map(|_| {
-            let c = L[(x % L.len() as u64) as usize] as char;
-            x /= L.len() as u64;
+    symbol::POSITIONS
+        .iter()
+        .map(|set| {
+            let c = set[(x % set.len() as u64) as usize] as char;
+            x /= set.len() as u64;
             c
         })
         .collect()
 }
 
+/// A symbol the client can draw (optional glyph set 1-4, then one character per position).
 pub fn valid_symbol(s: &str) -> bool {
-    s.len() == 4 && s.bytes().all(|c| c.is_ascii_alphabetic())
+    symbol::is_valid(s.as_bytes())
+}
+
+/// What happened to a player's request to choose their own symbol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetSymbol {
+    Changed { old: String, new: String },
+    /// The account already has this symbol.
+    Unchanged(String),
+    /// Unknown name or wrong password (not told apart).
+    BadLogin,
+    Invalid,
+    /// Another account has it.
+    Taken(String),
 }
 
 fn valid_name(s: &str) -> bool {
@@ -253,8 +270,21 @@ impl Accounts {
         rows.collect()
     }
 
+    /// The account (other than `except`) that wears this symbol. `ABCD` and `1ABCD` are the same symbol.
+    fn symbol_owner(&self, s: &str, except: Option<&str>) -> rusqlite::Result<Option<String>> {
+        let canon = symbol::canonical(s.as_bytes()).unwrap_or_else(|| s.to_string());
+        let long = if canon.len() == 4 { format!("1{canon}") } else { canon.clone() };
+        self.db
+            .query_row(
+                "SELECT name FROM accounts WHERE symbol IN (?1, ?2) AND name <> ?3 LIMIT 1",
+                params![canon, long, except.unwrap_or("")],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+    }
+
     fn symbol_taken(&self, s: &str) -> rusqlite::Result<bool> {
-        Ok(self.db.query_row("SELECT COUNT(*) FROM accounts WHERE symbol = ?1", params![s], |r| r.get::<_, i64>(0))? > 0)
+        Ok(self.symbol_owner(s, None)?.is_some())
     }
 
     /// Create an account. A random unused symbol is chosen unless one is given.
@@ -268,10 +298,10 @@ impl Accounts {
         if self.get(name).map_err(|e| e.to_string())?.is_some() {
             return Err(format!("account {name:?} already exists"));
         }
-        let symbol = match symbol {
-            Some(s) if !valid_symbol(s) => return Err("a symbol is 4 letters A-Z / a-z".into()),
-            Some(s) if self.symbol_taken(s).map_err(|e| e.to_string())? => return Err(format!("symbol {s} is taken")),
-            Some(s) => s.to_string(),
+        let symbol = match symbol.map(|s| symbol::canonical(s.as_bytes())) {
+            Some(None) => return Err(symbol::FORMAT_HELP.into()),
+            Some(Some(s)) if self.symbol_taken(&s).map_err(|e| e.to_string())? => return Err(format!("symbol {s} is taken")),
+            Some(Some(s)) => s,
             None => loop {
                 let s = random_symbol();
                 if !self.symbol_taken(&s).map_err(|e| e.to_string())? {
@@ -329,9 +359,14 @@ impl Accounts {
     }
 
     pub fn set_field(&self, name: &str, field: &str, value: &str) -> Result<bool, String> {
+        if field == "symbol" {
+            let s = symbol::canonical(value.as_bytes()).ok_or_else(|| symbol::FORMAT_HELP.to_string())?;
+            if let Some(other) = self.symbol_owner(&s, Some(name)).map_err(|e| e.to_string())? {
+                return Err(format!("symbol {s} is taken by {other}"));
+            }
+            return self.db.execute("UPDATE accounts SET symbol = ?2 WHERE name = ?1", params![name, s]).map(|n| n > 0).map_err(|e| e.to_string());
+        }
         let col = match field {
-            "symbol" if valid_symbol(value) => "symbol",
-            "symbol" => return Err("a symbol is 4 letters A-Z / a-z".into()),
             "age" => "age",
             "spells" => "spell_data",
             "ticket" => "ticket",
@@ -388,6 +423,36 @@ impl Accounts {
         }
     }
 
+    /// A player chooses their own symbol (with their password). Never creates an account.
+    pub fn set_symbol(&self, name: &str, password: &str, wanted: &str) -> SetSymbol {
+        let Some(new) = symbol::canonical(wanted.as_bytes()) else { return SetSymbol::Invalid };
+        let a = match self.check(name, password) {
+            Ok(Some(Ok(a))) => a,
+            Ok(_) => return SetSymbol::BadLogin,
+            Err(e) => {
+                tracing::error!("account database error: {e}");
+                return SetSymbol::BadLogin;
+            }
+        };
+        if a.symbol == new {
+            return SetSymbol::Unchanged(new);
+        }
+        match self.symbol_owner(&new, Some(&a.name)) {
+            Ok(None) => {}
+            Ok(Some(_)) => return SetSymbol::Taken(new),
+            Err(e) => {
+                tracing::error!("account database error: {e}");
+                return SetSymbol::Taken(new);
+            }
+        }
+        // UNIQUE(symbol) still guards against a race with another change
+        match self.db.execute("UPDATE accounts SET symbol = ?2 WHERE name = ?1", params![a.name, new]) {
+            Ok(1) => SetSymbol::Changed { old: a.symbol, new },
+            Ok(_) => SetSymbol::BadLogin,
+            Err(_) => SetSymbol::Taken(new),
+        }
+    }
+
     /// saveplayerdata.php. Returns false if the credentials are wrong.
     pub fn save_spells(&self, name: &str, password: &str, spell_data: &str) -> bool {
         match self.check(name, password) {
@@ -438,7 +503,7 @@ mod tests {
     #[test]
     fn legacy_hashes_are_upgraded() {
         let a = Accounts::in_memory().unwrap();
-        a.create("Old", "pw", Some("OldD")).unwrap();
+        a.create("Old", "pw", Some("Odet")).unwrap();
         // store a 0.2-style hash
         let salt = "0123456789abcdef";
         a.db.execute("UPDATE accounts SET salt = ?2, hash = ?3 WHERE name = ?1", params!["Old", salt, legacy_hash(salt, "pw")]).unwrap();
@@ -512,5 +577,69 @@ mod tests {
         assert_eq!(a.login("x", "", true), Login::Unknown, "no account without a password");
         let syms: std::collections::HashSet<String> = (0..50).map(|i| a.create(&format!("p{i}"), "x", None).unwrap().symbol).collect();
         assert_eq!(syms.len(), 50);
+        assert!(syms.iter().all(|s| valid_symbol(s) && s.len() == 4), "random symbols are drawable, glyph set 1");
+        // given symbols: checked, stored in the short form, unique across spellings
+        assert!(a.create("bad", "x", Some("zzzz")).is_err());
+        assert_eq!(a.create("g1", "x", Some("1Ods7")).unwrap().symbol, "Ods7");
+        assert!(a.create("g1b", "x", Some("Ods7")).is_err(), "1Ods7 and Ods7 are the same symbol");
+        assert_eq!(a.create("g2", "x", Some("2Ods7")).unwrap().symbol, "2Ods7", "another glyph set is another symbol");
+    }
+
+    #[test]
+    fn no_two_accounts_share_a_symbol() {
+        let a = Accounts::in_memory().unwrap();
+        a.create("Deer", "pw", Some("AQet")).unwrap();
+        a.create("Fawn", "pw", Some("2BRfu")).unwrap();
+        // every way a symbol gets to an account refuses one in use, in either spelling of glyph set 1
+        for s in ["AQet", "1AQet", "2BRfu"] {
+            assert!(a.create("x", "pw", Some(s)).is_err(), "create {s}");
+        }
+        a.create("Stag", "pw", Some("CSgv")).unwrap();
+        for s in ["AQet", "1AQet", "2BRfu"] {
+            assert!(a.set_field("Stag", "symbol", s).is_err(), "console set {s}");
+            assert!(matches!(a.set_symbol("Stag", "pw", s), SetSymbol::Taken(_)), "player set {s}");
+        }
+        // the database itself refuses a duplicate, whatever the code above does
+        assert!(a.db.execute("UPDATE accounts SET symbol = 'AQet' WHERE name = 'Stag'", []).is_err());
+        // another glyph set draws other glyphs: a different symbol
+        assert!(matches!(a.set_symbol("Stag", "pw", "3AQet"), SetSymbol::Changed { .. }));
+        // random symbols for many new accounts never repeat one in use
+        for i in 0..300 {
+            a.create(&format!("r{i}"), "pw", None).unwrap();
+        }
+        let all: Vec<String> = a.list().unwrap().into_iter().map(|x| symbol::canonical(x.symbol.as_bytes()).unwrap()).collect();
+        let unique: std::collections::HashSet<&String> = all.iter().collect();
+        assert_eq!(unique.len(), all.len());
+    }
+
+    #[test]
+    fn players_choose_their_symbol() {
+        let a = Accounts::in_memory().unwrap();
+        a.create("Deer", "pw", Some("AQet")).unwrap();
+        a.create("Fawn", "pw2", Some("BRfu")).unwrap();
+        assert_eq!(a.set_symbol("deer", "pw", "1Ods7"), SetSymbol::Changed { old: "AQet".into(), new: "Ods7".into() });
+        assert_eq!(a.login("Deer", "pw", false).response(), "Ods7\n4\n0,0,0,0\n0\n");
+        assert_eq!(a.set_symbol("Deer", "pw", "Ods7"), SetSymbol::Unchanged("Ods7".into()));
+        assert_eq!(a.set_symbol("Deer", "pw", "3Ods7"), SetSymbol::Changed { old: "Ods7".into(), new: "3Ods7".into() });
+        assert_eq!(a.login("Deer", "pw", false).response(), "3Ods7\n4\n0,0,0,0\n0\n", "5 characters: the client accepts 4 or 5");
+        // someone else's (in any spelling), wrong password, unknown name, bad format: nothing changes
+        assert_eq!(a.set_symbol("Deer", "pw", "1BRfu"), SetSymbol::Taken("BRfu".into()));
+        assert_eq!(a.set_symbol("Deer", "nope", "CSgv"), SetSymbol::BadLogin);
+        assert_eq!(a.set_symbol("Nobody", "pw", "CSgv"), SetSymbol::BadLogin);
+        assert_eq!(a.set_symbol("Deer", "pw", "zzzz"), SetSymbol::Invalid);
+        assert_eq!(a.set_symbol("Deer", "pw", "5CSgv"), SetSymbol::Invalid);
+        assert_eq!(a.set_symbol("Deer", "pw", "CSgv\r\nx"), SetSymbol::Invalid);
+        assert_eq!(a.get("deer").unwrap().unwrap().symbol, "3Ods7");
+        // the freed symbol can be taken by someone else
+        assert!(matches!(a.set_symbol("Fawn", "pw2", "AQet"), SetSymbol::Changed { .. }));
+        // the console's `account set <name> symbol` follows the same rules
+        assert!(a.set_field("Fawn", "symbol", "zzzz").is_err());
+        assert!(a.set_field("Fawn", "symbol", "3Ods7").is_err(), "taken");
+        assert_eq!(a.set_field("Fawn", "symbol", "1AQet"), Ok(true), "its own symbol, other spelling");
+        assert_eq!(a.get("fawn").unwrap().unwrap().symbol, "AQet");
+        // an account whose old symbol isn't drawable (made before 0.5.0) still logs in with it
+        a.db.execute("UPDATE accounts SET symbol = 'WxYz' WHERE name = 'Fawn'", []).unwrap();
+        assert_eq!(a.login("Fawn", "pw2", false).response(), "WxYz\n4\n0,0,0,0\n0\n");
+        assert!(matches!(a.set_symbol("Fawn", "pw2", "AQet"), SetSymbol::Changed { .. }));
     }
 }

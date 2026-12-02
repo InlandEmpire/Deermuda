@@ -1,5 +1,7 @@
-//! Plain-HTTP side: the login and spell-saving endpoints a patched client calls. Nothing else is served (patched
-//! clients keep their startup files locally). Supports GET/HEAD and keep-alive (the client reuses connections).
+//! Plain-HTTP side: the login and spell-saving endpoints a patched client calls, and Deermuda's own
+//! [`SYMBOL_PATH`], where Deermuda-Client-Patcher lets a player choose their symbol. Nothing else is served (patched
+//! clients keep their startup files locally). GET/HEAD for the game's endpoints, POST (small form bodies) for the
+//! symbol, keep-alive (the client reuses connections).
 
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -9,9 +11,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
 
-use crate::accounts::{Accounts, Login};
+use crate::accounts::{Accounts, Login, SetSymbol};
 use crate::guard::{LoginTokens, Throttle};
-use deermuda_interop::{login, web};
+use deermuda_interop::{login, symbol, web};
 
 /// Whole request head must arrive within this (stops clients that trickle bytes to hold connections).
 const HEAD_DEADLINE: Duration = Duration::from_secs(20);
@@ -20,11 +22,20 @@ const WRITE_DEADLINE: Duration = Duration::from_secs(30);
 /// Requests on one keep-alive connection.
 const MAX_REQUESTS: usize = 100;
 const MAX_HEAD: usize = 16 * 1024;
+/// Request bodies (only the symbol form has one: name, password, symbol).
+const MAX_BODY: usize = 1024;
+
+/// Deermuda's own endpoint (not the game's): `POST` a form `name=..&pass=..&symbol=..` to choose your symbol.
+/// Answers `text/plain` meant for the player; the HTTP status says what happened (200 changed or unchanged, 400
+/// not a drawable symbol, 403 wrong login or switched off, 409 taken, 429 locked out for failed logins).
+pub const SYMBOL_PATH: &str = "/deermuda/symbol";
 
 /// What the HTTP side serves: the register/*.php account endpoints.
 pub struct Site {
     pub accounts: Option<Arc<Mutex<Accounts>>>,
     pub auto_register: bool,
+    /// Players may choose their own symbol at [`SYMBOL_PATH`] (`[accounts] custom_symbols`).
+    pub custom_symbols: bool,
     pub throttle: Arc<Throttle>,
     /// Successful web logins, so the game server only publishes symbols that a login produced.
     pub tokens: Arc<LoginTokens>,
@@ -104,7 +115,7 @@ impl std::fmt::Display for Proxy {
 
 impl Site {
     pub fn new(accounts: Option<Arc<Mutex<Accounts>>>, auto_register: bool) -> Site {
-        Site { accounts, auto_register, throttle: Arc::default(), tokens: Arc::default(), trusted_proxies: Vec::new() }
+        Site { accounts, auto_register, custom_symbols: false, throttle: Arc::default(), tokens: Arc::default(), trusted_proxies: Vec::new() }
     }
 
     fn is_proxy(&self, ip: IpAddr) -> bool {
@@ -168,6 +179,10 @@ struct Request {
     host: String,
     forwarded_for: Option<String>,
     real_ip: Option<String>,
+    /// Body length from `Content-Length` (0 without one), or why the body can't be read: chunked bodies,
+    /// conflicting or bad lengths, too large.
+    body_len: Result<usize, &'static str>,
+    body: Vec<u8>,
 }
 
 fn parse_request(head: &str) -> Option<Request> {
@@ -186,10 +201,23 @@ fn parse_request(head: &str) -> Option<Request> {
     let mut keep_alive = version.eq_ignore_ascii_case("HTTP/1.1");
     let mut host = String::new();
     let (mut forwarded_for, mut real_ip) = (None, None);
+    let mut body_len: Result<usize, &'static str> = Ok(0);
+    let mut seen_length: Option<&str> = None;
     for l in lines {
         let Some((k, v)) = l.split_once(':') else { continue };
         let v = v.trim();
-        if k.eq_ignore_ascii_case("connection") {
+        if k.eq_ignore_ascii_case("content-length") {
+            // one plain decimal length; anything else (signs, lists, a second different value) is refused
+            body_len = match (seen_length, v.parse::<usize>()) {
+                (Some(prev), _) if prev != v => Err("400 Bad Request"),
+                (_, Ok(n)) if v.bytes().all(|c| c.is_ascii_digit()) && n <= MAX_BODY => body_len.and(Ok(n)),
+                (_, Ok(_)) if v.bytes().all(|c| c.is_ascii_digit()) => Err("413 Content Too Large"),
+                _ => Err("400 Bad Request"),
+            };
+            seen_length = Some(v);
+        } else if k.eq_ignore_ascii_case("transfer-encoding") {
+            body_len = Err("411 Length Required");
+        } else if k.eq_ignore_ascii_case("connection") {
             keep_alive = v.eq_ignore_ascii_case("keep-alive") || (keep_alive && !v.eq_ignore_ascii_case("close"));
         } else if k.eq_ignore_ascii_case("host") {
             host = v.to_string();
@@ -199,7 +227,7 @@ fn parse_request(head: &str) -> Option<Request> {
             real_ip = Some(v.to_string());
         }
     }
-    Some(Request { method, target, keep_alive, host, forwarded_for, real_ip })
+    Some(Request { method, target, keep_alive, host, forwarded_for, real_ip, body_len, body: Vec::new() })
 }
 
 async fn connection(mut sock: TcpStream, site: Arc<Site>) -> std::io::Result<()> {
@@ -227,8 +255,30 @@ async fn connection(mut sock: TcpStream, site: Arc<Site>) -> std::io::Result<()>
         };
         let head = String::from_utf8_lossy(&buf[..end]).to_string();
         buf.drain(..end + 4);
-        let Some(req) = parse_request(&head) else { return Ok(()) };
+        let Some(mut req) = parse_request(&head) else { return Ok(()) };
         let client = site.client_ip(peer.ip(), &req);
+        // the body (only the symbol form has one) arrives within the same deadline as the head
+        let len = match req.body_len {
+            Ok(n) => n,
+            Err(status) => {
+                info!(%client, "HTTP {} {} -> {status} (body refused)", req.method.escape_debug(), redact(&req.target).escape_debug());
+                req.keep_alive = false;
+                let _ = tokio::time::timeout(WRITE_DEADLINE, write_response(&mut sock, &req, status, status.as_bytes(), "text/plain")).await;
+                return Ok(());
+            }
+        };
+        while buf.len() < len {
+            let mut tmp = [0u8; 4096];
+            let n = match tokio::time::timeout_at(deadline, sock.read(&mut tmp)).await {
+                Ok(r) => r?,
+                Err(_) => return Ok(()),
+            };
+            if n == 0 {
+                return Ok(());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        req.body = buf.drain(..len).collect();
         // account work hashes passwords on purpose slowly: keep it off the async threads
         let (req, (status, body, ctype)) = {
             let site = site.clone();
@@ -244,30 +294,31 @@ async fn connection(mut sock: TcpStream, site: Arc<Site>) -> std::io::Result<()>
         } else {
             info!(%client, via = %peer, host = %req.host.escape_debug(), "HTTP {} {} -> {} ({} bytes)", req.method.escape_debug(), redact(&req.target).escape_debug(), status, body.len());
         }
-        let mut h = format!(
-            "HTTP/1.1 {status}\r\nDate: {}\r\nServer: deermuda\r\nX-Deermuda: {}\r\nContent-Length: {}\r\nContent-Type: {ctype}\r\nConnection: {}\r\n",
-            http_date(SystemTime::now()),
-            env!("CARGO_PKG_VERSION"),
-            body.len(),
-            if req.keep_alive { "keep-alive" } else { "close" }
-        );
-        h.push_str("\r\n");
-        let head_only = req.method.eq_ignore_ascii_case("HEAD");
-        let write = async {
-            sock.write_all(h.as_bytes()).await?;
-            if !head_only {
-                sock.write_all(&body).await?;
-            }
-            std::io::Result::Ok(())
-        };
-        match tokio::time::timeout(WRITE_DEADLINE, write).await {
+        match tokio::time::timeout(WRITE_DEADLINE, write_response(&mut sock, &req, status, &body, ctype)).await {
             Ok(r) => r?,
             Err(_) => return Ok(()),
         }
         if !req.keep_alive {
-            let _ = tokio::time::timeout(Duration::from_secs(2), sock.shutdown()).await;
             return Ok(());
         }
+    }
+    Ok(())
+}
+
+async fn write_response(sock: &mut TcpStream, req: &Request, status: &str, body: &[u8], ctype: &str) -> std::io::Result<()> {
+    let h = format!(
+        "HTTP/1.1 {status}\r\nDate: {}\r\nServer: deermuda\r\nX-Deermuda: {}\r\nContent-Length: {}\r\nContent-Type: {ctype}\r\nConnection: {}\r\n\r\n",
+        http_date(SystemTime::now()),
+        env!("CARGO_PKG_VERSION"),
+        body.len(),
+        if req.keep_alive { "keep-alive" } else { "close" }
+    );
+    sock.write_all(h.as_bytes()).await?;
+    if !req.method.eq_ignore_ascii_case("HEAD") {
+        sock.write_all(body).await?;
+    }
+    if !req.keep_alive {
+        let _ = tokio::time::timeout(Duration::from_secs(2), sock.shutdown()).await;
     }
     Ok(())
 }
@@ -352,12 +403,60 @@ fn php(req: &Request, site: &Site, script: &str, ip: IpAddr, now: Instant) -> Op
     Some(("200 OK", body.into_bytes(), "text/html"))
 }
 
+/// [`SYMBOL_PATH`]: a player chooses their own symbol with their account name and password.
+fn choose_symbol(req: &Request, site: &Site, ip: IpAddr, now: Instant) -> (&'static str, Vec<u8>, &'static str) {
+    let text = |status: &'static str, msg: &str| (status, format!("{msg}\n").into_bytes(), "text/plain; charset=utf-8");
+    if !req.method.eq_ignore_ascii_case("POST") {
+        return text("405 Method Not Allowed", "Send the symbol form with POST.");
+    }
+    let Some(accounts) = site.accounts.as_ref() else {
+        return text("403 Forbidden", "This server has no player accounts.");
+    };
+    if !site.custom_symbols {
+        info!(%ip, "symbol change refused: players can't choose their symbol on this server ([accounts] custom_symbols)");
+        return text("403 Forbidden", "This server doesn't let players choose their own symbol.");
+    }
+    let form = query(&format!("?{}", String::from_utf8_lossy(&req.body)));
+    let get = |k: &str| form.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()).unwrap_or_default();
+    let (name, pass, wanted) = (get("name"), get("pass"), get("symbol"));
+    if name.is_empty() || pass.is_empty() {
+        return text("400 Bad Request", "Enter your account name and password.");
+    }
+    let shown = name.escape_debug().to_string();
+    let th = &site.throttle;
+    if th.login_blocked(now, ip, &name) {
+        warn!(name = %shown, %ip, "symbol change refused: too many failed attempts (try again in 15 minutes)");
+        return text("429 Too Many Requests", "Too many failed logins for this account or from your address. Try again in 15 minutes.");
+    }
+    let db = accounts.lock().unwrap_or_else(|e| e.into_inner());
+    match db.set_symbol(&name, &pass, wanted.trim()) {
+        SetSymbol::Changed { old, new } => {
+            info!(name = %shown, old = %old.escape_debug(), new = %new, %ip, "symbol changed by the player");
+            text("200 OK", &format!("Your symbol is now {new}. The game shows it from your next login."))
+        }
+        SetSymbol::Unchanged(s) => text("200 OK", &format!("Your symbol already is {s}.")),
+        SetSymbol::BadLogin => {
+            warn!(name = %shown, %ip, "symbol change: wrong name or password");
+            th.login_failed(now, ip, &name);
+            text("403 Forbidden", "Wrong account name or password.")
+        }
+        SetSymbol::Invalid => {
+            let w: String = wanted.chars().take(16).collect();
+            text("400 Bad Request", &format!("{:?} can't be drawn by the game: {}.", w, symbol::FORMAT_HELP))
+        }
+        SetSymbol::Taken(s) => text("409 Conflict", &format!("The symbol {s} belongs to another player. Choose another one.")),
+    }
+}
+
 fn respond(req: &Request, site: &Site, ip: IpAddr, now: Instant) -> (&'static str, Vec<u8>, &'static str) {
+    let path = req.target.split(['?', '#']).next().unwrap_or("/");
+    if path.eq_ignore_ascii_case(SYMBOL_PATH) {
+        return choose_symbol(req, site, ip, now);
+    }
     let get = req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD");
     if !get {
         return ("405 Method Not Allowed", b"method not allowed".to_vec(), "text/plain");
     }
-    let path = req.target.split(['?', '#']).next().unwrap_or("/");
     let lower = path.to_ascii_lowercase();
     if let Some(script) = lower.strip_prefix(&format!("/{}/register/", web::ROOT.to_ascii_lowercase())) {
         if let Some(r) = php(req, site, script, ip, now) {
@@ -417,6 +516,79 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 mod tests {
     use super::*;
 
+    fn get_req(target: &str) -> Request {
+        Request { method: "GET".into(), target: target.into(), keep_alive: true, host: "forest.example.org".into(), forwarded_for: None, real_ip: None, body_len: Ok(0), body: Vec::new() }
+    }
+
+    fn post_req(target: &str, body: &str) -> Request {
+        Request { method: "POST".into(), body_len: Ok(body.len()), body: body.as_bytes().to_vec(), ..get_req(target) }
+    }
+
+    #[test]
+    fn players_choose_their_symbol() {
+        let accounts = Accounts::in_memory().unwrap();
+        accounts.create("Deer", "pw", Some("AQet")).unwrap();
+        accounts.create("Fawn", "pw2", Some("BRfu")).unwrap();
+        let mut site = Site::new(Some(Arc::new(Mutex::new(accounts))), true);
+        site.custom_symbols = true;
+        let now = Instant::now();
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        let call = |site: &Site, body: &str| {
+            let (status, body, ctype) = respond(&post_req("/deermuda/symbol", body), site, ip, now);
+            assert_eq!(ctype, "text/plain; charset=utf-8");
+            (status, String::from_utf8(body).unwrap())
+        };
+        let (s, b) = call(&site, "name=deer&pass=pw&symbol=2Ods7");
+        assert_eq!((s, b.as_str()), ("200 OK", "Your symbol is now 2Ods7. The game shows it from your next login.\n"));
+        // the game's next login gets it, and a token for it
+        let login = |site: &Site| String::from_utf8(respond(&get_req("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=pw"), site, ip, now).1).unwrap();
+        assert_eq!(login(&site), "2Ods7\n4\n0,0,0,0\n0\n");
+        assert!(site.tokens.take(now, b"2Ods7"));
+        assert_eq!(call(&site, "name=Deer&pass=pw&symbol=2Ods7").1, "Your symbol already is 2Ods7.\n");
+        // percent-encoded form values, the short spelling of glyph set 1
+        assert_eq!(call(&site, "name=De%65r&pass=p%77&symbol=1CSgv").1, "Your symbol is now CSgv. The game shows it from your next login.\n");
+        assert_eq!(call(&site, "name=Deer&pass=pw&symbol=BRfu").0, "409 Conflict");
+        assert_eq!(call(&site, "name=Deer&pass=pw&symbol=zzzz").0, "400 Bad Request");
+        assert_eq!(call(&site, "name=Deer&pass=pw").0, "400 Bad Request");
+        assert_eq!(call(&site, "name=Deer&symbol=CSgv").0, "400 Bad Request");
+        assert_eq!(call(&site, "name=Deer&pass=nope&symbol=Ods7"), ("403 Forbidden", "Wrong account name or password.\n".into()));
+        assert_eq!(call(&site, "name=Nobody&pass=pw&symbol=Ods7"), ("403 Forbidden", "Wrong account name or password.\n".into()));
+        // never registers a new account
+        assert!(site.accounts.as_ref().unwrap().lock().unwrap().get("Nobody").unwrap().is_none());
+        // only POST
+        assert_eq!(respond(&get_req("/deermuda/symbol?name=Deer&pass=pw&symbol=Ods7"), &site, ip, now).0, "405 Method Not Allowed");
+        // failed logins here count toward the same lockout as the game's login
+        for _ in 0..crate::guard::limits::FAILS_PER_NAME {
+            call(&site, "name=Fawn&pass=guess&symbol=Ods7");
+        }
+        assert_eq!(call(&site, "name=Fawn&pass=pw2&symbol=Ods7").0, "429 Too Many Requests");
+        assert_eq!(String::from_utf8(respond(&get_req("/TheEndlessForest/register/logingetdata.php?name=Fawn&pass=pw2"), &site, ip, now).1).unwrap(), "Wrong password.\n");
+        // switched off by the server: says so, changes nothing
+        site.custom_symbols = false;
+        assert_eq!(call(&site, "name=Deer&pass=pw&symbol=Ods7"), ("403 Forbidden", "This server doesn't let players choose their own symbol.\n".into()));
+        assert_eq!(site.accounts.as_ref().unwrap().lock().unwrap().get("Deer").unwrap().unwrap().symbol, "CSgv");
+        // no accounts at all
+        let none = Site { custom_symbols: true, ..Site::new(None, false) };
+        assert_eq!(call(&none, "name=Deer&pass=pw&symbol=Ods7").1, "This server has no player accounts.\n");
+        // the game's endpoints still take only GET/HEAD
+        assert_eq!(respond(&post_req("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=pw", ""), &site, ip, now).0, "405 Method Not Allowed");
+    }
+
+    #[test]
+    fn request_bodies() {
+        let len = |h: &str| parse_request(&format!("POST /deermuda/symbol HTTP/1.1\r\nHost: a{h}")).unwrap().body_len;
+        assert_eq!(len(""), Ok(0));
+        assert_eq!(len("\r\nContent-Length: 42"), Ok(42));
+        assert_eq!(len("\r\ncontent-length: 7\r\nContent-Length: 7"), Ok(7), "a repeated identical length is fine");
+        assert_eq!(len("\r\nContent-Length: 7\r\nContent-Length: 8"), Err("400 Bad Request"));
+        assert_eq!(len("\r\nContent-Length: +7"), Err("400 Bad Request"));
+        assert_eq!(len("\r\nContent-Length: 7, 7"), Err("400 Bad Request"));
+        assert_eq!(len(&format!("\r\nContent-Length: {}", MAX_BODY + 1)), Err("413 Content Too Large"));
+        assert_eq!(len("\r\nContent-Length: 99999999999999999999999"), Err("400 Bad Request"));
+        assert_eq!(len("\r\nTransfer-Encoding: chunked"), Err("411 Length Required"));
+        assert_eq!(len("\r\nTransfer-Encoding: chunked\r\nContent-Length: 5"), Err("411 Length Required"));
+    }
+
     #[test]
     fn dates() {
         assert_eq!(http_date(UNIX_EPOCH), "Thu, 01 Jan 1970 00:00:00 GMT");
@@ -438,7 +610,7 @@ mod tests {
         let site = Site::new(Some(Arc::new(Mutex::new(accounts))), false);
         let ip: IpAddr = "203.0.113.9".parse().unwrap();
         let call = |t: &str| {
-            let r = Request { method: "GET".into(), target: t.into(), keep_alive: true, host: "forest.example.org".into(), forwarded_for: None, real_ip: None };
+            let r = get_req(t);
             let (status, body, _) = respond(&r, &site, ip, Instant::now());
             (status, String::from_utf8(body).unwrap())
         };
@@ -513,7 +685,7 @@ mod tests {
         site.accounts.as_ref().unwrap().lock().unwrap().create("Deer", "right", Some("FTiy")).unwrap();
         let now = Instant::now();
         let call = |t: &str, ip: &str| {
-            let r = Request { method: "GET".into(), target: t.into(), keep_alive: true, host: "h".into(), forwarded_for: None, real_ip: None };
+            let r = get_req(t);
             String::from_utf8(respond(&r, &site, ip.parse().unwrap(), now).1).unwrap()
         };
         for _ in 0..crate::guard::limits::FAILS_PER_IP {

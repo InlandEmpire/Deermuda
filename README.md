@@ -9,7 +9,7 @@ You need your own installed copy of the game.
 > code, the tests and the documentation, was written by Claude (Anthropic's AI assistant) working in Claude Code,
 > directed and tested by a human. Treat it as you would any early-stage code: read it before you rely on it.
 
-**Status: 0.4.1, early.** With the real client against this server, it has been verified that:
+**Status: 0.5.0, early.** With the real client against this server, it has been verified that:
 - the client starts (patched, with its startup files kept locally) and connects (DirectPlay 8),
 - you can play as a guest, or log in (local accounts, created on first login by default),
 - two clients on the same PC see each other and move in real time,
@@ -29,7 +29,9 @@ shared variables (positions, actions, appearance, ...) identified by GUIDs. Deer
 - a DirectPlay 8 host (wire-compatible with Windows' `dpnet.dll`; checked against the real stack),
 - a shared-variable relay that speaks the client's "Network Manage" protocol,
 - the web endpoints the client logs in with, backed by a SQLite account store,
-- publishing a player's symbol after login,
+- publishing a player's symbol (pictogram) after login. Every account has its own: no two share one. Players can
+  choose theirs with Deermuda-Client-Patcher's "Set symbol" (account name and password), unless the server
+  switches that off (`[accounts] custom_symbols`),
 - server-owned world state (persisted and settable from a console),
 - author powers (night, weather, music, presents, lightning, news, ...) triggered from the console, with the server
   acting as an author through a reserved player slot ([docs/POWERS.md](docs/POWERS.md)).
@@ -43,7 +45,7 @@ with confidence levels, are in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 Deermuda ships no game files and needs none on a server. Patched clients use the copies already on the player's own
 PC. Don't put the game's files or anyone else's content (patch files, news files, art, music) on a public server or
 in a fork of this repository: sharing them is up to their owners, not to Deermuda or the people who run it.
-Deermuda's web side serves only the login endpoints, never files.
+Deermuda's web side serves only the login endpoints and the patcher's symbol form, never files.
 
 ## Clients
 Players point their game at a Deermuda server with

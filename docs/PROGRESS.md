@@ -94,14 +94,24 @@ Guessed / unknown: see docs/PROTOCOL.md section 5 (login PHP formats, game-level
 - Testing from inside the server's own network fails on many home routers (no NAT hairpinning): test from outside,
   e.g. through a VPN or a phone's mobile data.
 
+## Session 7 (2026-12-02): symbols (0.5.0)
+- Symbol format from the project: one character per position (`A-O`, `P-Z`/`a-d`, `e-s`, `t-z`/`0-7`), optional
+  glyph set `1`-`4` in front (`deermuda-interop` `symbol`). Symbols are unique (`AQet` = `1AQet`).
+- Players set their own symbol from Deermuda-Client-Patcher 0.4.0 (`POST /deermuda/symbol`, account name and
+  password); `[accounts] custom_symbols` switches it off, and the patcher then shows the server's refusal.
+- Verified: unit tests (including the lockout), and the patcher's CLI and window against a local server (changed,
+  unchanged, taken, invalid, wrong login, switched off, server down). **Not yet seen in game:** whether every
+  symbol in the ranges draws, and the glyph sets 2-4.
+
 ## Next
-1. Try `power` commands in game (which values look right per power); emotes/actions/spells between two clients.
-2. Admin players as authors (e.g. Twin Gods around an admin's deer: `power twingods <slot> as <slot>`).
-3. Ename soul events: decide/implement server behaviour (Message from Server 2/3, souls counters).
-4. Try the other container setups: Docker Engine with Compose, the Quadlet service unit, behind nginx.
-5. A bot client for tests: it needs the item GUIDs of one player slot, now known from `networkValues.cgr`.
-6. Tickets/festivals, other server-owned variables (Message from Server, Graves/Stones Configuration, Author Data).
-7. (done) First real-client run; Docker/Podman image built and run; multiplayer over the internet.
+1. Check the new symbols in game (a few per position range, and `2...`/`3...`/`4...`).
+2. Try `power` commands in game (which values look right per power); emotes/actions/spells between two clients.
+3. Admin players as authors (e.g. Twin Gods around an admin's deer: `power twingods <slot> as <slot>`).
+4. Ename soul events: decide/implement server behaviour (Message from Server 2/3, souls counters).
+5. Try the other container setups: Docker Engine with Compose, the Quadlet service unit, behind nginx.
+6. A bot client for tests: it needs the item GUIDs of one player slot, now known from `networkValues.cgr`.
+7. Tickets/festivals, other server-owned variables (Message from Server, Graves/Stones Configuration, Author Data).
+8. (done) First real-client run; Docker/Podman image built and run; multiplayer over the internet.
 
 ## History
 - Session 1: recon (HTTP bootstrap, UDP flow), deermuda-capture stub, pktmon capture. Stub run with 404s: client stalled

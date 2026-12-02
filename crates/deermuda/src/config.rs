@@ -30,6 +30,8 @@ pub struct AccountsCfg {
     pub db: PathBuf,
     /// A login with an unknown name creates the account (with a random symbol).
     pub auto_register: bool,
+    /// Players may choose their own symbol (Deermuda-Client-Patcher's "Set symbol", with their password).
+    pub custom_symbols: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -43,7 +45,7 @@ pub struct GameCfg {
 
 impl Default for AccountsCfg {
     fn default() -> Self {
-        AccountsCfg { enabled: true, db: PathBuf::from("deermuda-accounts.sqlite"), auto_register: true }
+        AccountsCfg { enabled: true, db: PathBuf::from("deermuda-accounts.sqlite"), auto_register: true, custom_symbols: true }
     }
 }
 impl Default for GameCfg {
@@ -125,6 +127,15 @@ impl Default for Q3dCfg {
     }
 }
 
+/// An on/off value from an environment variable: true/false, 1/0, on/off, yes/no (any case).
+pub fn parse_switch(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "on" | "yes" => Some(true),
+        "false" | "0" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 impl Config {
     pub fn load(path: &std::path::Path) -> Result<Config, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -146,5 +157,12 @@ mod tests {
         let d: Config = toml::from_str(include_str!("../../../docker/deermuda.docker.toml")).unwrap();
         assert_eq!((d.http.bind.as_str(), d.udp.allow_lan, d.game.dir.to_str().unwrap()), ("0.0.0.0:8080", true, "/data/game"));
         assert!(d.game.require_tables && d.server.log_file.is_empty());
+        assert!(c.accounts.custom_symbols && d.accounts.custom_symbols);
+        let off: Config = toml::from_str("[accounts]\ncustom_symbols = false").unwrap();
+        assert!(!off.accounts.custom_symbols && off.accounts.auto_register);
+        assert_eq!(["TRUE", " 1", "on", "Yes"].map(parse_switch), [Some(true); 4]);
+        assert_eq!(["false", "0", "OFF", "no"].map(parse_switch), [Some(false); 4]);
+        assert_eq!(parse_switch("maybe"), None);
+        assert_eq!(parse_switch(""), None);
     }
 }

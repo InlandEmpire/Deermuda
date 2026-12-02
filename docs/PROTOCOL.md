@@ -139,7 +139,9 @@ Network Value = f32, Network Matrix = 4x4 f32 (64 bytes), Network Text = C strin
 ## 6. Login [obs][cli]
 1. HTTP `GET /TheEndlessForest/register/logingetdata.php?name=<name>&pass=<password>` (some builds ask for
    `logingetdataDEV.php`; both are served). The reply is read as rows split on `\n`:
-   - row 0: symbol (4 letters). Correct login iff its length is 4 or 5 (5 tolerates a trailing `\r`).
+   - row 0: symbol. Correct login iff its length is 4 or 5 (so a glyph-set digit in front fits). Drawable symbols
+     are one character from each of `A-O`, `P-Z`/`a-d`, `e-s`, `t-z`/`0-7`, optionally preceded by the glyph set
+     `1`-`4` (none = 1) [given by the project; drawing not checked in game here].
      `Wrong password.` / `Please register.` are compared literally.
    - row 1: age (integer; 4 = adult, the value every player had in the capture)
    - row 2: spell data: entries split on `;`, columns `,`: antlers, mask, skin, body
@@ -185,5 +187,5 @@ Network Value = f32, Network Matrix = 4x4 f32 (64 bytes), Network Text = C strin
 ## 8. Open questions
 1. Which groups and items the client uses at runtime (to be read from a `--dump` of the real client).
 2. (resolved) Player slot 0 is the server's: the client never draws a deer for it; clients get slots from 1.
-3. Valid symbol alphabet (Deermuda generates 4 random ASCII letters) [hyp].
+3. (resolved) Valid symbol alphabet: see section 6 (`deermuda-interop` `symbol`).
 4. Festival tickets (`register/ticket.txt` + row 3) are not handled beyond "no ticket".

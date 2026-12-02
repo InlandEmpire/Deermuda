@@ -2,7 +2,7 @@
 services:
   deermuda:
     build: .
-    image: deermuda:0.4.1
+    image: deermuda:0.5.0
     container_name: deermuda
     restart: unless-stopped
     init: true
@@ -11,6 +11,10 @@ services:
       # can't store "host:port"). Rootless Podman needs net.ipv4.ip_unprivileged_port_start=80 (docs/DOCKER.md).
       - "${DEERMUDA_HTTP_PORT:-80}:8080/tcp"
       - "25857:25857/udp"   # DirectPlay (the game always uses this port)
+    environment:
+      # Players may choose their own symbol with Deermuda-Client-Patcher ("Set symbol"). "false" switches it off;
+      # the patcher then tells them this server doesn't allow it.
+      DEERMUDA_CUSTOM_SYMBOLS: "true"
     volumes:
       # Everything the server writes (accounts database) and reads (networkValues.cgr from your game install).
       # Must be writable by uid 10001: `sudo chown -R 10001:10001 docker-data`.

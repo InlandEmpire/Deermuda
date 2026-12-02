@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.0 (early)
+- Symbols (pictograms) follow the characters the game can draw: one character from each group, `A-O`, `P-Z`/`a-d`,
+  `e-s`, `t-z`/`0-7` (e.g. `AQet`), optionally with the glyph set `2`, `3` or `4` in front (`2AQet`; without it,
+  set 1, so `1AQet` is stored as `AQet`). New random symbols use these ranges. `account add` and `account set ...
+  symbol` refuse other symbols. Older accounts keep their symbols and still log in.
+- Symbols are unique: no two accounts share one, in any spelling (`AQet` = `1AQet`). This applies to random
+  symbols, the console, and players choosing theirs. Another glyph set is another symbol (`2AQet` is not `AQet`).
+- Players can choose their own symbol: Deermuda-Client-Patcher 0.4.0 sends account name, password and symbol to
+  `POST /deermuda/symbol`, and shows the server's answer: changed, already set, taken, not drawable, wrong login,
+  or "this server doesn't let players choose their own symbol". It never creates accounts. Failed logins count toward
+  the same 15-minute lockout as the game's login. The game shows the new symbol from the next login.
+- `[accounts] custom_symbols` (default `true`) or `DEERMUDA_CUSTOM_SYMBOLS=true|false` switches that on or off. The
+  startup log says which.
+- HTTP: request bodies (only the symbol form has one) are limited to 1 KB and must arrive within the request
+  deadline. Chunked bodies and conflicting lengths are refused.
+- A login symbol is now only published after a web login for any symbol-like text (4-5 letters or digits), so the
+  new symbols with digits or a glyph set can't be worn without logging in either.
+- Behind nginx: the block in DOCKER.md also passes `/deermuda/symbol`; add that location to an existing config.
+- Docs: fixed a version-bump slip in DOCKER.md (the rename was 0.4.0).
+
 ## 0.4.1 (early)
 - Docs: multiplayer over the internet is verified. Game clients on different networks played together, with the
   server image (0.3.3) built and run in rootless Podman on Fedora, directly on port 80. The README, DOCKER.md,

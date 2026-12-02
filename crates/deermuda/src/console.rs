@@ -7,7 +7,7 @@ use crate::accounts::Accounts;
 use crate::server::Server;
 
 pub const ACCOUNT_HELP: &str = "account list
-account add <name> <password> [symbol]      symbol: 4 letters A-Z/a-z (random if omitted)
+account add <name> <password> [symbol]      symbol: A-O, P-Z/a-d, e-s, t-z/0-7 (e.g. AQet), optionally glyph set 2-4 first (2AQet); random if omitted
 account passwd <name> <password>
 account set <name> <symbol|age|spells|ticket> <value>
 account admin <name> <on|off>
