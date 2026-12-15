@@ -88,6 +88,14 @@ pub mod login {
     pub const PLEASE_REGISTER: &str = "Please register.";
     /// Age row of the login reply (4 = adult).
     pub const DEFAULT_AGE: i64 = 4;
+    /// Age row value that makes the client a fawn. LoginRequest.cgr ("Set Age cc") copies the row into both
+    /// `Age val` (what is drawn, and sent to the other players as `Age netval`) and `Real Age val`; the body, antlers,
+    /// sounds and motion sets pick their fawn variant for age 2 (Call Selected runs child `age + 2`: `2-Fawn cc`,
+    /// e.g. PlayerAvatar.cgr "Deer Body cs") and the adult one for 4. With a real age below 4 the game's own Options
+    /// has no "Fawn?" checkbox, so a fawn stays one until the server sends 4.
+    pub const FAWN_AGE: i64 = 2;
+    /// How long a new account is a fawn by default (`[accounts] fawn_days`).
+    pub const DEFAULT_FAWN_DAYS: u32 = 30;
     /// Spell data row: antlers, mask, skin, body.
     pub const DEFAULT_SPELLS: &str = "0,0,0,0";
     /// Ticket row: no festival ticket.

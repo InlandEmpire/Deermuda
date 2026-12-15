@@ -163,7 +163,13 @@ Network Value = f32, Network Matrix = 4x4 f32 (64 bytes), Network Text = C strin
      are one character from each of `A-O`, `P-Z`/`a-d`, `e-s`, `t-z`/`0-7`, optionally preceded by the glyph set
      `1`-`4` (none = 1) [given by the project; drawing not checked in game here].
      `Wrong password.` / `Please register.` are compared literally.
-   - row 1: age (integer; 4 = adult, the value every player had in the capture)
+   - row 1: age (integer; 4 = adult, the value every player had in the capture; **2 = fawn**). [cli] LoginRequest.cgr
+     "Set Age cc" converts the row to an integer and sets both `Age val` (drawn, and sent to everyone as
+     `Age netval`) and `Real Age val`. Body, antlers, mask, sounds, motion and shadows choose by age: Call Selected
+     runs child `age + 2` (`2-Fawn cc` / `4-Adult cc`, e.g. PlayerAvatar.cgr "Deer Body cs"; CharacterManager tests
+     `A!=2`). The game's own Options only offer a "Fawn?" checkbox when the real age is >= 4 (adults may look like
+     a fawn), so a fawn stays one until the server sends 4. Guests are set to 4. The `Registered val` / date channels
+     next to it (YYYYMMDD) are not wired in. [obs] A login answered with 2 draws a fawn (checked with the real game).
    - row 2: spell data: entries split on `;`, columns `,`: antlers, mask, skin, body
    - row 3: ticket (`0` = none)
 2. The client then sets its own `password text` (group LoginDetails) to `ClientBasedLogin\r\n<symbol>` and its

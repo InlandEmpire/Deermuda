@@ -2,7 +2,7 @@
 services:
   deermuda:
     build: .
-    image: deermuda:0.6.0
+    image: deermuda:0.7.0
     container_name: deermuda
     restart: unless-stopped
     init: true
@@ -16,6 +16,8 @@ services:
       # Players may choose their own symbol with Deermuda-Client-Launcher ("Set symbol"). "false" switches it off;
       # the launcher then tells them this server doesn't allow it.
       DEERMUDA_CUSTOM_SYMBOLS: "true"
+      # A new account's deer is a fawn for this many days (players can opt out in the launcher); "0": adults.
+      DEERMUDA_FAWN_DAYS: "30"
     volumes:
       # Everything the server writes (accounts database, the server's key deermuda-tls.key) and reads
       # (networkValues.cgr from your game install).

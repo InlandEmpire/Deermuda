@@ -31,8 +31,15 @@ fn account_cmd(args: Vec<String>) -> i32 {
     if let Some(old) = deermuda::accounts::adopt_legacy_db(&db) {
         eprintln!("renamed {} to {} (the default name before 0.4.0)", old.display(), db.display());
     }
+    // `account add` makes fawns for as long as the server would
+    let fawn_days = Some(PathBuf::from("deermuda.toml")).filter(|p| p.is_file()).and_then(|p| Config::load(&p).ok()).map(|c| c.accounts.fawn_days);
     let a = match deermuda::accounts::Accounts::open(&db) {
-        Ok(a) => a,
+        Ok(mut a) => {
+            if let Some(d) = std::env::var("DEERMUDA_FAWN_DAYS").ok().and_then(|v| v.trim().parse().ok()).or(fawn_days) {
+                a.set_fawn_days(d);
+            }
+            a
+        }
         Err(e) => {
             eprintln!("cannot open {}: {e}", db.display());
             return 1;
@@ -166,6 +173,16 @@ fn main() {
                     eprintln!("{var}={v:?}: use true or false");
                     std::process::exit(2);
                 }
+            }
+        }
+    }
+    // numbers
+    if let Ok(v) = std::env::var("DEERMUDA_FAWN_DAYS") {
+        match v.trim().parse::<u32>() {
+            Ok(d) if d <= 3650 => cfg.accounts.fawn_days = d,
+            _ => {
+                eprintln!("DEERMUDA_FAWN_DAYS={v:?}: use a number of days (0 = new accounts start as adults)");
+                std::process::exit(2);
             }
         }
     }

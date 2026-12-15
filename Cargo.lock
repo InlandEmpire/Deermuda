@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "deermuda"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "deermuda-cgr",
  "deermuda-interop",
@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "deermuda-cgr"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "deermuda-interop",
  "deermuda-proto",
@@ -113,11 +113,11 @@ dependencies = [
 
 [[package]]
 name = "deermuda-interop"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "deermuda-proto"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "deermuda-interop",
 ]

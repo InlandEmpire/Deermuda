@@ -1,7 +1,7 @@
 # Podman Quadlet unit: runs deermuda as a systemd user service (rootless). See docs/DOCKER.md, "Fedora with Podman".
 # Install:  cp docker/deermuda.container ~/.config/containers/systemd/
 #           systemctl --user daemon-reload && systemctl --user start deermuda
-# Expects the image built as localhost/deermuda:0.6.0 and the data folder at ~/Deermuda/docker-data.
+# Expects the image built as localhost/deermuda:0.7.0 and the data folder at ~/Deermuda/docker-data.
 
 [Unit]
 Description=Deermuda (multiplayer server compatible with The Endless Forest 3)
@@ -9,7 +9,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Container]
-Image=localhost/deermuda:0.6.0
+Image=localhost/deermuda:0.7.0
 ContainerName=deermuda
 # host port 80 -> 8080 in the container: login (Deermuda-Client-Launcher's encrypted connection); 25857/udp: the game.
 # Any login port works, e.g. PublishPort=8857:8080/tcp, and players enter host:8857 in the launcher. Port 80 needs
@@ -18,6 +18,8 @@ PublishPort=80:8080/tcp
 PublishPort=25857:25857/udp
 # Players choose their own symbol with Deermuda-Client-Launcher (on by default); uncomment to switch it off
 #Environment=DEERMUDA_CUSTOM_SYMBOLS=false
+# New accounts are fawns for 30 days (players can opt out in the launcher); uncomment to change it (0 = adults)
+#Environment=DEERMUDA_FAWN_DAYS=30
 # %h = your home folder; :Z relabels the folder for SELinux. Holds the accounts and the server's key (back it up).
 Volume=%h/Deermuda/docker-data:/data:Z
 # hardening (same as compose.yaml)

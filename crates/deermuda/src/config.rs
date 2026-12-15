@@ -32,6 +32,9 @@ pub struct AccountsCfg {
     pub auto_register: bool,
     /// Players may choose their own symbol (Deermuda-Client-Launcher's "Set symbol").
     pub custom_symbols: bool,
+    /// A new account's deer is a fawn for this many days (the login reply says age 2, then 4). 0 = new accounts start
+    /// as adults. Players can opt out when their account is made (the launcher's "Start as fawn" checkbox).
+    pub fawn_days: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -45,7 +48,13 @@ pub struct GameCfg {
 
 impl Default for AccountsCfg {
     fn default() -> Self {
-        AccountsCfg { enabled: true, db: PathBuf::from("deermuda-accounts.sqlite"), auto_register: true, custom_symbols: true }
+        AccountsCfg {
+            enabled: true,
+            db: PathBuf::from("deermuda-accounts.sqlite"),
+            auto_register: true,
+            custom_symbols: true,
+            fawn_days: deermuda_interop::login::DEFAULT_FAWN_DAYS,
+        }
     }
 }
 impl Default for GameCfg {
@@ -167,6 +176,9 @@ mod tests {
         }
         let off: Config = toml::from_str("[accounts]\ncustom_symbols = false").unwrap();
         assert!(!off.accounts.custom_symbols && off.accounts.auto_register);
+        assert_eq!((c.accounts.fawn_days, d.accounts.fawn_days, off.accounts.fawn_days), (30, 30, 30));
+        let adults: Config = toml::from_str("[accounts]\nfawn_days = 0").unwrap();
+        assert_eq!(adults.accounts.fawn_days, 0);
         assert_eq!(["TRUE", " 1", "on", "Yes"].map(parse_switch), [Some(true); 4]);
         assert_eq!(["false", "0", "OFF", "no"].map(parse_switch), [Some(false); 4]);
         assert_eq!(parse_switch("maybe"), None);

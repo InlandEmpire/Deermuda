@@ -10,6 +10,10 @@
 /serve/
 /docker-data/
 
+# the server's TLS private key (its identity: never commit, back it up)
+*.key
+*.pem
+
 # local server state
 deermuda.toml
 *.sqlite

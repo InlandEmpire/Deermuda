@@ -88,11 +88,16 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         if let Some(old) = crate::accounts::adopt_legacy_db(&cfg.accounts.db) {
             info!("database {} renamed to {} (the default name before 0.4.0)", old.display(), cfg.accounts.db.display());
         }
-        let a = Accounts::open(&cfg.accounts.db).map_err(|e| format!("cannot open {}: {e}", cfg.accounts.db.display()))?;
+        let mut a = Accounts::open(&cfg.accounts.db).map_err(|e| format!("cannot open {}: {e}", cfg.accounts.db.display()))?;
+        a.set_fawn_days(cfg.accounts.fawn_days);
         let n = a.list().map(|l| l.len()).unwrap_or(0);
         let onoff = |b: bool| if b { "on" } else { "off" };
+        let fawns = match cfg.accounts.fawn_days {
+            0 => "new accounts start as adults".to_string(),
+            d => format!("new accounts are fawns for {d} days unless the player opts out"),
+        };
         info!(
-            "database: {} ({} accounts, auto-register {}, players choosing their symbol {})",
+            "database: {} ({} accounts, auto-register {}, players choosing their symbol {}, {fawns})",
             cfg.accounts.db.display(),
             n,
             onoff(cfg.accounts.auto_register),

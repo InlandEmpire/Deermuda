@@ -44,6 +44,10 @@ auto_register = true
 # Players may choose their own symbol (pictogram) with Deermuda-Client-Launcher's "Set symbol". Set false to keep
 # the symbols the server hands out (the launcher then says so).
 custom_symbols = true
+# A new account's deer is a fawn for this many days, then grows up (the game draws age 2 as a fawn, 4 as an adult).
+# Players can opt out when they create their account (the launcher's "Start as fawn" checkbox). 0 = new accounts
+# start as adults. `account set <name> fawn <days|off>` changes it for one account.
+fawn_days = 30
 
 [game]
 # Read-only: the server reads the network variable table from engine\network\Common\networkValues.cgr.

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.0 (early)
+- **Fawns.** A new account's deer is a fawn for 30 days, then grows into an adult by itself. The login reply's age
+  row says `2` (the client draws a fawn: body, antlers, sounds, motion) during that time, then the stored age (`4`).
+  Found in the client's graphs and checked with the real game (a fawn and an adult account side by side).
+  - `[accounts] fawn_days` (default 30; `0` = new accounts start as adults), or `DEERMUDA_FAWN_DAYS`.
+  - Players choose with Deermuda-Client-Launcher 0.6.0's **Start as fawn (new accounts only)** checkbox: the
+    launcher's login sends `fawn=1|0`, used only if that login creates the account. Without it (older launchers,
+    game logins that register) the server's default applies: a fawn.
+  - The launcher's login answer adds `created=1` (this login made the account) and `fawn_days=<n>` (days left), so
+    the launcher can tell the player. Older launchers ignore the extra lines.
+  - Console / CLI: `account list` has a `fawn` column (days left) and shows the age the game is told;
+    `account set <name> fawn <days|off>`; `account add ... [adult]` (new accounts are fawns like any other unless
+    `adult`).
+  - Accounts made before 0.7.0 are grown up (new column `fawn_until`, added automatically).
+
 ## 0.6.0 (early)
 - **Encrypted login for Deermuda-Client-Launcher** (the renamed Deermuda-Client-Patcher). The game can only send its
   login over plain HTTP, so the launcher carries it: the game logs in at a bridge on the player's own PC, and the

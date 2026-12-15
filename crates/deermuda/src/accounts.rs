@@ -6,7 +6,8 @@
 //!   row 0: the player's symbol, 4 characters or a glyph-set digit and 4 characters (the login counts as correct
 //!          iff its length is 4 or 5; `deermuda_interop::symbol`),
 //!          or `Wrong password.` / `Please register.`
-//!   row 1: age (integer; 4 = adult, what every player had in the captured session)
+//!   row 1: age (integer; 4 = adult, what every player had in the captured session; 2 = fawn: a new account is
+//!          one for `[accounts] fawn_days`, unless the player opted out when it was made)
 //!   row 2: spell data, entries split on `;`, columns `antlers,mask,skin,body`
 //!   row 3: festival ticket (`0` = none)
 //! Spells are saved with `register/saveplayerdata.php?name=<n>&pass=<p>&spellData=<a,m,s,b>`.
@@ -21,7 +22,7 @@ use std::path::Path;
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
-pub use deermuda_interop::login::{DEFAULT_AGE, DEFAULT_SPELLS, NO_TICKET};
+pub use deermuda_interop::login::{DEFAULT_AGE, DEFAULT_FAWN_DAYS, DEFAULT_SPELLS, FAWN_AGE, NO_TICKET};
 use deermuda_interop::symbol;
 
 /// The default database file name before 0.4.0.
@@ -58,6 +59,26 @@ pub struct Account {
     pub ticket: String,
     /// Server administrator. Only settable from the CLI / server console (never over HTTP or by auto-register).
     pub admin: bool,
+    /// Unix time until which the deer is a fawn (0: never / grown up). `age` is the age after that.
+    pub fawn_until: i64,
+}
+
+const DAY: i64 = 86_400;
+
+impl Account {
+    /// The age the game is told at `now` (unix seconds): a fawn until `fawn_until`, then `age`.
+    pub fn age_at(&self, now: i64) -> i64 {
+        if now < self.fawn_until {
+            FAWN_AGE
+        } else {
+            self.age
+        }
+    }
+
+    /// Whole days of fawn time left at `now`, rounded up (None: not a fawn).
+    pub fn fawn_days_left(&self, now: i64) -> Option<i64> {
+        (now < self.fawn_until).then(|| (self.fawn_until - now + DAY - 1) / DAY)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,8 +93,13 @@ pub enum Login {
 impl Login {
     /// Body of the logingetdata.php reply.
     pub fn response(&self) -> String {
+        self.response_at(unix_now())
+    }
+
+    /// The reply at `now` (unix seconds): the age row says fawn while the account is in its fawn time.
+    pub fn response_at(&self, now: i64) -> String {
         match self {
-            Login::Ok(a) | Login::Created(a) => format!("{}\n{}\n{}\n{}\n", a.symbol, a.age, a.spell_data, a.ticket),
+            Login::Ok(a) | Login::Created(a) => format!("{}\n{}\n{}\n{}\n", a.symbol, a.age_at(now), a.spell_data, a.ticket),
             Login::WrongPassword => format!("{}\n", deermuda_interop::login::WRONG_PASSWORD),
             Login::Unknown => format!("{}\n", deermuda_interop::login::PLEASE_REGISTER),
         }
@@ -82,6 +108,8 @@ impl Login {
 
 pub struct Accounts {
     db: Connection,
+    /// How long a new player account is a fawn (`[accounts] fawn_days`; 0 = never).
+    fawn_days: u32,
 }
 
 /// The original (0.1/0.2) scheme: one SHA-256 of "salt:password". Still accepted, upgraded on the next login.
@@ -287,20 +315,41 @@ impl Accounts {
             );",
         )?;
         // migrations for databases created by older versions
-        let has_admin: bool = db.prepare("SELECT 1 FROM pragma_table_info('accounts') WHERE name = 'admin'")?.exists([])?;
-        if !has_admin {
+        let has = |col: &str| -> rusqlite::Result<bool> { db.prepare("SELECT 1 FROM pragma_table_info('accounts') WHERE name = ?1")?.exists(params![col]) };
+        if !has("admin")? {
             db.execute_batch("ALTER TABLE accounts ADD COLUMN admin INTEGER NOT NULL DEFAULT 0;")?;
         }
-        Ok(Accounts { db })
+        // 0.7.0: fawn time (accounts made before it are grown up)
+        if !has("fawn_until")? {
+            db.execute_batch("ALTER TABLE accounts ADD COLUMN fawn_until INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        Ok(Accounts { db, fawn_days: DEFAULT_FAWN_DAYS })
+    }
+
+    /// How long new player accounts are fawns (`[accounts] fawn_days`; 0 = they start as adults).
+    pub fn set_fawn_days(&mut self, days: u32) {
+        self.fawn_days = days;
+    }
+
+    pub fn fawn_days(&self) -> u32 {
+        self.fawn_days
     }
 
     fn row(&self, name: &str) -> rusqlite::Result<Option<(String, String, Account)>> {
         self.db
-            .query_row("SELECT name, salt, hash, symbol, age, spell_data, ticket, admin FROM accounts WHERE name = ?1", params![name], |r| {
+            .query_row("SELECT name, salt, hash, symbol, age, spell_data, ticket, admin, fawn_until FROM accounts WHERE name = ?1", params![name], |r| {
                 Ok((
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
-                    Account { name: r.get(0)?, symbol: r.get(3)?, age: r.get(4)?, spell_data: r.get(5)?, ticket: r.get(6)?, admin: r.get::<_, i64>(7)? != 0 },
+                    Account {
+                        name: r.get(0)?,
+                        symbol: r.get(3)?,
+                        age: r.get(4)?,
+                        spell_data: r.get(5)?,
+                        ticket: r.get(6)?,
+                        admin: r.get::<_, i64>(7)? != 0,
+                        fawn_until: r.get(8)?,
+                    },
                 ))
             })
             .optional()
@@ -311,8 +360,10 @@ impl Accounts {
     }
 
     pub fn list(&self) -> rusqlite::Result<Vec<Account>> {
-        let mut st = self.db.prepare("SELECT name, symbol, age, spell_data, ticket, admin FROM accounts ORDER BY name")?;
-        let rows = st.query_map([], |r| Ok(Account { name: r.get(0)?, symbol: r.get(1)?, age: r.get(2)?, spell_data: r.get(3)?, ticket: r.get(4)?, admin: r.get::<_, i64>(5)? != 0 }))?;
+        let mut st = self.db.prepare("SELECT name, symbol, age, spell_data, ticket, admin, fawn_until FROM accounts ORDER BY name")?;
+        let rows = st.query_map([], |r| {
+            Ok(Account { name: r.get(0)?, symbol: r.get(1)?, age: r.get(2)?, spell_data: r.get(3)?, ticket: r.get(4)?, admin: r.get::<_, i64>(5)? != 0, fawn_until: r.get(6)? })
+        })?;
         rows.collect()
     }
 
@@ -333,8 +384,13 @@ impl Accounts {
         Ok(self.symbol_owner(s, None)?.is_some())
     }
 
-    /// Create an account. A random unused symbol is chosen unless one is given.
+    /// Create an adult account (no fawn time). A random unused symbol is chosen unless one is given.
     pub fn create(&self, name: &str, password: &str, symbol: Option<&str>) -> Result<Account, String> {
+        self.create_as(name, password, symbol, false)
+    }
+
+    /// Create a player's account. With `fawn` (and `fawn_days` > 0) its deer is a fawn for `fawn_days` days.
+    pub fn create_as(&self, name: &str, password: &str, symbol: Option<&str>, fawn: bool) -> Result<Account, String> {
         if !valid_name(name) || name.chars().count() > MAX_NEW_NAME || name.trim() != name {
             return Err(format!("invalid name (1-{MAX_NEW_NAME} characters, no control characters, no leading/trailing spaces)"));
         }
@@ -356,11 +412,12 @@ impl Accounts {
             },
         };
         let salt = new_salt();
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let now = unix_now();
+        let fawn_until = if fawn && self.fawn_days > 0 { now + i64::from(self.fawn_days) * DAY } else { 0 };
         self.db
             .execute(
-                "INSERT INTO accounts (name, salt, hash, symbol, age, spell_data, ticket, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![name, salt, hash(&salt, password), symbol, DEFAULT_AGE, DEFAULT_SPELLS, NO_TICKET, now],
+                "INSERT INTO accounts (name, salt, hash, symbol, age, spell_data, ticket, created, fawn_until) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![name, salt, hash(&salt, password), symbol, DEFAULT_AGE, DEFAULT_SPELLS, NO_TICKET, now, fawn_until],
             )
             .map_err(|e| e.to_string())?;
         Ok(self.get(name).map_err(|e| e.to_string())?.unwrap())
@@ -409,9 +466,9 @@ impl Accounts {
     }
 
     /// A launcher logs in with the password: a new session token (the account is created like a game login would
-    /// be, if `auto_register`).
-    pub fn open_session(&self, name: &str, password: &str, auto_register: bool) -> Session {
-        let (account, created) = match self.login(name, password, auto_register, false) {
+    /// be, if `auto_register`). `fawn`: the player's "Start as fawn" choice, used only if this creates the account.
+    pub fn open_session(&self, name: &str, password: &str, auto_register: bool, fawn: bool) -> Session {
+        let (account, created) = match self.login_as(name, password, auto_register, false, fawn) {
             Login::Ok(a) => (a, false),
             Login::Created(a) => (a, true),
             Login::WrongPassword => return Session::WrongPassword,
@@ -487,11 +544,22 @@ impl Accounts {
             }
             return self.db.execute("UPDATE accounts SET symbol = ?2 WHERE name = ?1", params![name, s]).map(|n| n > 0).map_err(|e| e.to_string());
         }
+        if field == "fawn" {
+            // days from now, or off/0: grown up now
+            let until = match value.trim().to_ascii_lowercase().as_str() {
+                "off" | "no" | "false" | "0" => 0,
+                v => match v.parse::<u32>() {
+                    Ok(d) if d <= 3650 => unix_now() + i64::from(d) * DAY,
+                    _ => return Err("fawn: a number of days from now (1-3650), or off".into()),
+                },
+            };
+            return self.db.execute("UPDATE accounts SET fawn_until = ?2 WHERE name = ?1", params![name, until]).map(|n| n > 0).map_err(|e| e.to_string());
+        }
         let col = match field {
             "age" => "age",
             "spells" => "spell_data",
             "ticket" => "ticket",
-            _ => return Err(format!("unknown field {field} (symbol, age, spells, ticket)")),
+            _ => return Err(format!("unknown field {field} (symbol, age, spells, ticket, fawn)")),
         };
         let sql = format!("UPDATE accounts SET {col} = ?2 WHERE name = ?1");
         let r = if col == "age" {
@@ -533,7 +601,13 @@ impl Accounts {
     }
 
     /// A game login. `secure`: over the launcher's encrypted connection, where `password` may be a session token.
+    /// An account it creates starts as a fawn (when the server has fawn time).
     pub fn login(&self, name: &str, password: &str, auto_register: bool, secure: bool) -> Login {
+        self.login_as(name, password, auto_register, secure, true)
+    }
+
+    /// [`Accounts::login`]; `fawn` decides the fawn time of an account it creates.
+    fn login_as(&self, name: &str, password: &str, auto_register: bool, secure: bool, fawn: bool) -> Login {
         match self.check(name, password, secure) {
             Ok(Some(Ok(a))) => {
                 let _ = self.db.execute("UPDATE accounts SET last_login = strftime('%s','now') WHERE name = ?1", params![a.name]);
@@ -541,7 +615,7 @@ impl Accounts {
             }
             Ok(Some(Err(()))) => Login::WrongPassword,
             // a token never creates an account
-            Ok(None) if auto_register && !(secure && is_token(password)) && self.count().is_ok_and(|n| n < MAX_ACCOUNTS) => match self.create(name, password, None) {
+            Ok(None) if auto_register && !(secure && is_token(password)) && self.count().is_ok_and(|n| n < MAX_ACCOUNTS) => match self.create_as(name, password, None, fawn) {
                 Ok(a) => Login::Created(a),
                 Err(_) => Login::Unknown,
             },
@@ -779,12 +853,12 @@ mod tests {
         let a = Accounts::in_memory().unwrap();
         a.create("Deer", "pw", Some("AQet")).unwrap();
         a.create("Fawn", "pw2", Some("BRfu")).unwrap();
-        assert_eq!(a.open_session("Deer", "nope", true), Session::WrongPassword);
-        assert_eq!(a.open_session("Nobody", "pw", false), Session::Unknown);
-        let Session::Opened { token, account, created: false } = a.open_session("deer", "pw", false) else { panic!() };
+        assert_eq!(a.open_session("Deer", "nope", true, true), Session::WrongPassword);
+        assert_eq!(a.open_session("Nobody", "pw", false, true), Session::Unknown);
+        let Session::Opened { token, account, created: false } = a.open_session("deer", "pw", false, true) else { panic!() };
         assert_eq!(account.name, "Deer");
         assert!(is_token(&token) && token.len() == 52);
-        let Session::Opened { token: other, .. } = a.open_session("Deer", "pw", false) else { panic!() };
+        let Session::Opened { token: other, .. } = a.open_session("Deer", "pw", false, true) else { panic!() };
         assert_ne!(token, other, "every login gets its own token");
         // the token only stands in for the password on the encrypted connection
         assert!(matches!(a.login("Deer", &token, false, true), Login::Ok(_)));
@@ -817,7 +891,7 @@ mod tests {
         // at most MAX_SESSIONS per account; the oldest go
         let tokens: Vec<String> = (0..MAX_SESSIONS + 2)
             .map(|i| {
-                let Session::Opened { token, .. } = a.open_session("Deer", "new", false) else { panic!() };
+                let Session::Opened { token, .. } = a.open_session("Deer", "new", false, true) else { panic!() };
                 a.db.execute("UPDATE sessions SET last_used = last_used + ?2 WHERE hash = ?1", params![token_hash(&token), i as i64]).unwrap();
                 token
             })
@@ -829,9 +903,67 @@ mod tests {
         a.db.execute("UPDATE sessions SET last_used = last_used - ?1", params![SESSION_IDLE_DAYS * 86_400 + 60]).unwrap();
         assert_eq!(a.login("Deer", tokens.last().unwrap(), false, true), Login::WrongPassword);
         // launcher login may register like a game login
-        assert!(matches!(a.open_session("Newbie", "pw", true), Session::Opened { created: true, .. }));
+        assert!(matches!(a.open_session("Newbie", "pw", true, true), Session::Opened { created: true, .. }));
         // deleting an account removes its sessions
         a.delete("Newbie").unwrap();
         assert_eq!(a.session_count("Newbie"), 0);
+    }
+
+    #[test]
+    fn new_accounts_start_as_fawns_for_fawn_days() {
+        let mut a = Accounts::in_memory().unwrap();
+        assert_eq!(a.fawn_days(), 30, "the default");
+        let now = unix_now();
+        // launcher login, "Start as fawn" ticked: a fawn for 30 days, then the stored adult age
+        let Session::Opened { account: f, created: true, .. } = a.open_session("Fawn", "pw", true, true) else { panic!() };
+        assert_eq!((f.age_at(now), f.fawn_days_left(now)), (FAWN_AGE, Some(30)));
+        assert_eq!(f.age_at(f.fawn_until), DEFAULT_AGE, "grown up on the day");
+        assert_eq!(f.fawn_days_left(f.fawn_until - 1), Some(1));
+        let Login::Ok(again) = a.login("Fawn", "pw", false, false) else { panic!() };
+        assert_eq!(Login::Ok(again.clone()).response_at(now), format!("{}\n2\n0,0,0,0\n0\n", again.symbol));
+        assert_eq!(Login::Ok(again.clone()).response_at(now + 30 * DAY), format!("{}\n4\n0,0,0,0\n0\n", again.symbol));
+        // not ticked: an adult from the start
+        let Session::Opened { account: d, .. } = a.open_session("Deer", "pw", true, false) else { panic!() };
+        assert_eq!((d.age_at(now), d.fawn_days_left(now), d.fawn_until), (DEFAULT_AGE, None, 0));
+        // the choice only applies when the login makes the account: an existing one keeps its age
+        let Session::Opened { account: d2, created: false, .. } = a.open_session("Deer", "pw", true, true) else { panic!() };
+        assert_eq!(d2.fawn_until, 0);
+        let Session::Opened { account: f2, created: false, .. } = a.open_session("Fawn", "pw", true, false) else { panic!() };
+        assert_eq!(f2.fawn_until, f.fawn_until);
+        // a game login that registers follows the server's default (a fawn); `create` is an adult
+        let Login::Created(g) = a.login("Game", "pw", true, false) else { panic!() };
+        assert!(g.fawn_days_left(now).is_some());
+        assert_eq!(a.create("Made", "pw", None).unwrap().fawn_until, 0);
+        // fawn_days = 0: nobody starts as a fawn, whatever they chose
+        a.set_fawn_days(0);
+        let Session::Opened { account: n, .. } = a.open_session("Later", "pw", true, true) else { panic!() };
+        assert_eq!(n.age_at(now), DEFAULT_AGE);
+        a.set_fawn_days(7);
+        let Session::Opened { account: w, .. } = a.open_session("Week", "pw", true, true) else { panic!() };
+        assert_eq!(w.fawn_days_left(now), Some(7));
+        // the console: days from now, or off
+        assert_eq!(a.set_field("Deer", "fawn", "3"), Ok(true));
+        assert_eq!(a.get("deer").unwrap().unwrap().fawn_days_left(unix_now()), Some(3));
+        assert_eq!(a.set_field("Fawn", "fawn", "off"), Ok(true));
+        assert_eq!(a.get("fawn").unwrap().unwrap().age_at(unix_now()), DEFAULT_AGE);
+        assert!(a.set_field("Fawn", "fawn", "soon").is_err());
+        assert!(a.set_field("Fawn", "fawn", "99999").is_err());
+        assert_eq!(a.set_field("Nobody", "fawn", "3"), Ok(false));
+        assert!(a.list().unwrap().iter().any(|x| x.name == "Deer" && x.fawn_until > 0));
+    }
+
+    #[test]
+    fn accounts_from_before_fawns_are_grown_up() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (name TEXT PRIMARY KEY COLLATE NOCASE, salt TEXT NOT NULL, hash TEXT NOT NULL,
+             symbol TEXT NOT NULL UNIQUE, age INTEGER NOT NULL, spell_data TEXT NOT NULL, ticket TEXT NOT NULL,
+             created INTEGER NOT NULL, last_login INTEGER, admin INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO accounts VALUES ('old', 's', 'h', 'ABCD', 4, '0,0,0,0', '0', 0, NULL, 0);",
+        )
+        .unwrap();
+        let a = Accounts::init(db).unwrap();
+        let old = a.get("old").unwrap().unwrap();
+        assert_eq!((old.fawn_until, old.age_at(unix_now())), (0, DEFAULT_AGE));
     }
 }

@@ -6,11 +6,14 @@ use std::time::Instant;
 use crate::accounts::Accounts;
 use crate::server::Server;
 
-pub const ACCOUNT_HELP: &str = "account list
-account add <name> <password> [symbol]      symbol: A-O, P-Z/a-d, e-s, t-z/0-7 (e.g. AQet), optionally glyph set 2-4 first (2AQet); random if omitted
+pub const ACCOUNT_HELP: &str = "account list                                  (fawn: days the deer is still a fawn)
+account add <name> <password> [symbol] [adult]
+                                              symbol: A-O, P-Z/a-d, e-s, t-z/0-7 (e.g. AQet), optionally glyph set 2-4 first (2AQet); random if omitted
+                                              a fawn for [accounts] fawn_days like any new account, unless `adult`
 account passwd <name> <password>              also logs the account out of every launcher
 account logout <name>                         log the account out of every launcher (e.g. a lost PC)
-account set <name> <symbol|age|spells|ticket> <value>
+account set <name> <symbol|age|spells|ticket|fawn> <value>
+                                              fawn: days from now (the game draws a fawn until then), or off (grown up now)
 account admin <name> <on|off>
 account del <name>";
 
@@ -34,15 +37,28 @@ pub fn account(a: &Accounts, args: &[&str]) -> Result<String, String> {
     match args {
         ["list"] => {
             let l = a.list().map_err(e)?;
-            let mut out = format!("{:<24} {:<6} {:>3}  {:<20} {:<6} admin\n", "name", "symbol", "age", "spells", "ticket");
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+            let mut out = format!("{:<24} {:<6} {:>3} {:>4}  {:<20} {:<6} admin\n", "name", "symbol", "age", "fawn", "spells", "ticket");
             for x in &l {
-                out.push_str(&format!("{:<24} {:<6} {:>3}  {:<20} {:<6} {}\n", x.name, x.symbol, x.age, x.spell_data, x.ticket, if x.admin { "yes" } else { "" }));
+                let fawn = x.fawn_days_left(now).map(|d| format!("{d}d")).unwrap_or_default();
+                out.push_str(&format!("{:<24} {:<6} {:>3} {:>4}  {:<20} {:<6} {}\n", x.name, x.symbol, x.age_at(now), fawn, x.spell_data, x.ticket, if x.admin { "yes" } else { "" }));
             }
             out.push_str(&format!("{} account(s)", l.len()));
             Ok(out)
         }
-        ["add", name, pass] => a.create(name, pass, None).map(|x| format!("created {} with symbol {}", x.name, x.symbol)),
-        ["add", name, pass, sym] => a.create(name, pass, Some(sym)).map(|x| format!("created {} with symbol {}", x.name, x.symbol)),
+        ["add", name, pass, rest @ ..] if rest.len() <= 2 => {
+            let adult = rest.last().is_some_and(|w| w.eq_ignore_ascii_case("adult"));
+            let sym = rest.first().filter(|w| !w.eq_ignore_ascii_case("adult")).copied();
+            if rest.len() == 2 && !adult {
+                return Err(ACCOUNT_HELP.into());
+            }
+            let x = a.create_as(name, pass, sym, !adult)?;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+            Ok(match x.fawn_days_left(now) {
+                Some(d) => format!("created {} with symbol {} (a fawn for {d} days)", x.name, x.symbol),
+                None => format!("created {} with symbol {}", x.name, x.symbol),
+            })
+        }
         ["passwd", name, pass] => found(a.set_password(name, pass).map_err(e)?, "password changed; every launcher logged out"),
         ["logout", name] => {
             a.get(name).map_err(e)?.ok_or("no such account")?;
@@ -269,9 +285,29 @@ mod tests {
         assert!(account(&a, &["admin", "nobody", "on"]).is_err());
         assert!(account(&a, &["admin", "deer", "maybe"]).is_err());
         assert!(account(&a, &[]).is_err());
-        assert!(matches!(a.open_session("Deer", "pw", false), crate::accounts::Session::Opened { .. }));
+        assert!(matches!(a.open_session("Deer", "pw", false, true), crate::accounts::Session::Opened { .. }));
         assert_eq!(account(&a, &["logout", "deer"]).unwrap(), "1 launcher session(s) ended");
         assert_eq!(a.session_count("Deer"), 0);
         assert!(account(&a, &["logout", "nobody"]).is_err());
+    }
+
+    #[test]
+    fn fawn_commands() {
+        let a = Accounts::in_memory().unwrap();
+        // like any new account: a fawn for fawn_days, unless `adult`
+        assert_eq!(account(&a, &["add", "Bambi", "pw"]).unwrap().split(" with symbol ").next().unwrap(), "created Bambi");
+        assert!(account(&a, &["add", "Bambi2", "pw"]).unwrap().ends_with("(a fawn for 30 days)"));
+        assert!(!account(&a, &["add", "Stag", "pw", "adult"]).unwrap().contains("fawn"));
+        assert!(account(&a, &["add", "Hart", "pw", "CSgv", "ADULT"]).unwrap().ends_with("with symbol CSgv"));
+        assert!(account(&a, &["add", "Roe", "pw", "AQet"]).unwrap().ends_with("with symbol AQet (a fawn for 30 days)"));
+        assert!(account(&a, &["add", "Doe", "pw", "AQet", "now"]).is_err(), "only `adult` may follow the symbol");
+        let list = account(&a, &["list"]).unwrap();
+        let line = |n: &str| list.lines().find(|l| l.starts_with(n)).unwrap().split_whitespace().map(String::from).collect::<Vec<_>>();
+        assert_eq!(line("Bambi ")[2..4], ["2".to_string(), "30d".to_string()], "{list}");
+        assert_eq!(line("Stag ")[2], "4");
+        assert_eq!(account(&a, &["set", "Stag", "fawn", "5"]).unwrap(), "fawn updated");
+        assert!(account(&a, &["list"]).unwrap().lines().any(|l| l.starts_with("Stag ") && l.contains(" 2   5d ")));
+        assert_eq!(account(&a, &["set", "Bambi", "fawn", "off"]).unwrap(), "fawn updated");
+        assert!(account(&a, &["set", "Bambi", "fawn", "maybe"]).is_err());
     }
 }

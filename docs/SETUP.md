@@ -23,6 +23,9 @@ Each play session:
      `e-s`, `t-z`/`0-7` (e.g. `AQet`), optionally with the glyph set `2`, `3` or `4` in front (`2AQet`). Players
      can choose theirs with Deermuda-Client-Launcher's "Set symbol"; turn that off
      with `[accounts] custom_symbols = false`.
+   - A new account's deer is a fawn for 30 days, then an adult (`[accounts] fawn_days`, `0` = start as adults). The
+     player decides when the account is made (the launcher's "Start as fawn (new accounts only)" checkbox, on by
+     default). `account list` shows the days left; `account set <name> fawn <days|off>` changes them.
    - The server reads the login variable table from the game's `engine\network\Common\networkValues.cgr`
      (read-only; `[game] dir` if the game is installed elsewhere). Without it logins stay guests.
 3. Ctrl+C in the server window disconnects everyone cleanly.

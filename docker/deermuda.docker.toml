@@ -38,6 +38,9 @@ auto_register = true
 # Players may choose their own symbol with Deermuda-Client-Launcher. Usually switched with the
 # DEERMUDA_CUSTOM_SYMBOLS environment variable instead (true/false, docs/DOCKER.md).
 custom_symbols = true
+# A new account's deer is a fawn for this many days (0 = start as adults). Players can opt out in the launcher.
+# Also settable with the DEERMUDA_FAWN_DAYS environment variable.
+fawn_days = 30
 
 [game]
 # Only engine/network/Common/networkValues.cgr is read: copy that one file from your game install to

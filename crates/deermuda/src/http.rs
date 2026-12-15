@@ -373,6 +373,23 @@ fn field(form: &[(String, String)], k: &str) -> String {
     form.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()).unwrap_or_default()
 }
 
+/// The launcher's login answer: `token=`, `name=`, `symbol=`, then `created=1` when this login made the account and
+/// `fawn_days=<n>` while its deer is a fawn (launchers before 0.6.0 read only the first three).
+fn session_answer(token: &str, a: &crate::accounts::Account, created: bool) -> Reply {
+    let mut s = format!("token={token}\nname={}\nsymbol={}\n", a.name, a.symbol);
+    if created {
+        s.push_str("created=1\n");
+    }
+    if let Some(d) = a.fawn_days_left(unix_secs()) {
+        s.push_str(&format!("fawn_days={d}\n"));
+    }
+    ("200 OK", s.into_bytes(), "text/plain; charset=utf-8")
+}
+
+fn unix_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
 /// [`SESSION_PATH`]: the launcher logs in with the password and gets a session token for its bridge.
 fn open_session(req: &Request, site: &Site, ip: IpAddr, now: Instant) -> Reply {
     let form = match launcher_form(req) {
@@ -394,7 +411,7 @@ fn open_session(req: &Request, site: &Site, ip: IpAddr, now: Instant) -> Reply {
     if pass.is_empty() {
         // a check of a session the launcher already has
         return match db.resume_session(&name, &token) {
-            Some(a) => ("200 OK", format!("token={token}\nname={}\nsymbol={}\n", a.name, a.symbol).into_bytes(), "text/plain; charset=utf-8"),
+            Some(a) => session_answer(&token, &a, false),
             None => {
                 debug!(name = %shown, "launcher session check: ended");
                 th.login_failed(now, ip, &name);
@@ -403,15 +420,19 @@ fn open_session(req: &Request, site: &Site, ip: IpAddr, now: Instant) -> Reply {
         };
     }
     let may_register = site.auto_register && th.may_register(now, ip);
-    match db.open_session(&name, &pass, may_register) {
+    // "Start as fawn": only matters if this login makes the account. Launchers before 0.6.0 don't send it: the
+    // server's default (a fawn, when it has fawn time).
+    let fawn = !matches!(field(&form, "fawn").trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no");
+    match db.open_session(&name, &pass, may_register, fawn) {
         Session::Opened { token, account, created } => {
             if created {
                 th.registered(now, ip);
-                info!(name = %account.name.escape_debug(), symbol = %account.symbol, %ip, "launcher login: new account registered");
+                let fawn_days = account.fawn_days_left(unix_secs()).unwrap_or(0);
+                info!(name = %account.name.escape_debug(), symbol = %account.symbol, %ip, fawn_days, "launcher login: new account registered");
             } else {
                 info!(name = %account.name.escape_debug(), symbol = %account.symbol, "launcher login ok");
             }
-            ("200 OK", format!("token={token}\nname={}\nsymbol={}\n", account.name, account.symbol).into_bytes(), "text/plain; charset=utf-8")
+            session_answer(&token, &account, created)
         }
         Session::WrongPassword | Session::Unknown => {
             warn!(name = %shown, %ip, "launcher login: wrong name or password");
@@ -622,6 +643,39 @@ mod tests {
         site.custom_symbols = true;
         assert_eq!(respond(&plain(post_req("/deermuda/symbol", "name=Deer&pass=pw&symbol=Ods7")), &site, ip, now).0, "403 Forbidden");
         assert_eq!(site.accounts.as_ref().unwrap().lock().unwrap().get("Deer").unwrap().unwrap().symbol, "CSgv");
+    }
+
+    #[test]
+    fn start_as_fawn_from_the_launcher() {
+        let site = Site::new(Some(Arc::new(Mutex::new(Accounts::in_memory().unwrap()))), true);
+        let now = Instant::now();
+        let call = |body: &str, ip: &str| {
+            let (status, body, _) = respond(&tls(post_req(SESSION_PATH, body)), &site, ip.parse().unwrap(), now);
+            (status, String::from_utf8(body).unwrap())
+        };
+        let game_age = |name: &str, body: &str| {
+            let token = body.lines().find_map(|l| l.strip_prefix("token=")).unwrap();
+            let login = format!("/TheEndlessForest/register/logingetdata.php?name={name}&pass={token}");
+            let reply = String::from_utf8(respond(&tls(get_req(&login)), &site, "203.0.113.1".parse().unwrap(), now).1).unwrap();
+            reply.lines().nth(1).unwrap().to_string()
+        };
+        // ticked: a new account, a fawn for 30 days; the game is told age 2
+        let (s, b) = call("name=Bambi&pass=pw&fawn=1", "203.0.113.1");
+        assert_eq!(s, "200 OK");
+        assert!(b.ends_with("\ncreated=1\nfawn_days=30\n"), "{b}");
+        assert_eq!(game_age("Bambi", &b), "2");
+        // the next login (or the check before Play) still says so, without `created`
+        let (_, again) = call("name=Bambi&pass=pw&fawn=0", "203.0.113.1");
+        assert!(again.ends_with("\nfawn_days=30\n") && !again.contains("created="), "{again}");
+        // not ticked: an adult from the start
+        let (_, b) = call("name=Stag&pass=pw&fawn=0", "203.0.113.2");
+        assert!(b.ends_with("\ncreated=1\n") && !b.contains("fawn_days"), "{b}");
+        assert_eq!(game_age("Stag", &b), "4");
+        // a launcher that doesn't send the field (before 0.6.0): the server's default
+        let (_, b) = call("name=Faun&pass=pw", "203.0.113.3");
+        assert!(b.contains("\nfawn_days=30\n"), "{b}");
+        // and old launchers still find their three lines
+        assert!(b.starts_with("token=dmt_") && b.contains("\nname=Faun\nsymbol="), "{b}");
     }
 
     #[test]

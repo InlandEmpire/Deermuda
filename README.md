@@ -9,7 +9,7 @@ You need your own installed copy of the game.
 > code, the tests and the documentation, was written by Claude (Anthropic's AI assistant) working in Claude Code,
 > directed and tested by a human. Treat it as you would any early-stage code: read it before you rely on it.
 
-**Status: 0.6.0, early.** With the real client against this server, it has been verified that:
+**Status: 0.7.0, early.** With the real client against this server, it has been verified that:
 - the client starts (patched, with its startup files kept locally) and connects (DirectPlay 8),
 - you can play as a guest, or log in (local accounts, created on first login by default),
 - two clients on the same PC see each other and move in real time,
@@ -33,6 +33,8 @@ shared variables (positions, actions, appearance, ...) identified by GUIDs. Deer
 - publishing a player's symbol (pictogram) after login. Every account has its own: no two share one. Players can
   choose theirs with Deermuda-Client-Launcher's "Set symbol", unless the server
   switches that off (`[accounts] custom_symbols`),
+- fawns: a new account's deer is a fawn for 30 days, then grows up (`[accounts] fawn_days`); players can opt out
+  with Deermuda-Client-Launcher's "Start as fawn" checkbox when they create their account,
 - server-owned world state (persisted and settable from a console),
 - author powers (night, weather, music, presents, lightning, news, ...) triggered from the console, with the server
   acting as an author through a reserved player slot ([docs/POWERS.md](docs/POWERS.md)).
