@@ -97,11 +97,12 @@ pub async fn run(cfg: Config) -> Result<(), String> {
             d => format!("new accounts are fawns for {d} days unless the player opts out"),
         };
         info!(
-            "database: {} ({} accounts, auto-register {}, players choosing their symbol {}, {fawns})",
+            "database: {} ({} accounts, auto-register {}, players choosing their symbol {}, their set in the launcher {}, {fawns})",
             cfg.accounts.db.display(),
             n,
             onoff(cfg.accounts.auto_register),
-            onoff(cfg.accounts.custom_symbols)
+            onoff(cfg.accounts.custom_symbols),
+            onoff(cfg.accounts.custom_sets)
         );
         Some(Arc::new(Mutex::new(a)))
     } else {
@@ -114,6 +115,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         let l = TcpListener::bind(&cfg.http.bind).await.map_err(|e| format!("cannot bind HTTP {}: {e}", cfg.http.bind))?;
         let mut site = crate::http::Site::new(accounts.clone(), cfg.accounts.auto_register);
         site.custom_symbols = cfg.accounts.custom_symbols;
+        site.custom_sets = cfg.accounts.custom_sets;
         let (id, created) = crate::tls::load_or_create(&cfg.http.tls_key).map_err(|e| format!("[http] tls_key: {e}"))?;
         if created {
             info!("TLS: made a new key in {} (keep it: players' launchers remember it)", cfg.http.tls_key.display());

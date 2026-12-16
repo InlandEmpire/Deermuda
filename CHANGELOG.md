@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.8.0 (early)
+- **Sets.** A set is the four spells a deer wears (antlers, mask, pelt, shapeshift). Players can now choose theirs
+  in Deermuda-Client-Launcher 0.8.0 from a set file (`SpellData.cgr`) on their PC. The launcher reads the file and
+  sends only four numbers, and the server never receives, stores or serves a file. Every set file players pass
+  around works, including the decimal pelts (such as 9.6875) and decorated antlers (1.01-1.03).
+  - `POST /deermuda/set` (TLS only): `name`, `pass` (password or the launcher's token), `set=a,m,s,b`. Answers 200
+    changed or unchanged, 400 not a set the game can draw, 403 wrong login or switched off, 429 locked out. Failed
+    logins count toward the usual lockout. It never creates an account.
+  - `[accounts] custom_sets` (default `true`) or `DEERMUDA_CUSTOM_SETS=true|false` switches it on or off.
+- **Every set is checked, wherever it comes from.** The launcher, the game's own "save set"
+  (`saveplayerdata.php`) and the console's `account set <name> spells` all use one check. It takes exactly four
+  plain numbers, each one the game can draw:
+  - antlers and masks: 0-31 or 40;
+  - antlers also 1.01-1.03;
+  - pelts: 0-41, with up to 4 decimals;
+  - shapeshifts: 0-30.
+  
+  The set is stored in its shortest spelling (the game's `2.` becomes `2`). Before, anything made of digits and
+  `.,;-` was stored.
+  - A refused in-game save stores nothing and answers `Set not saved: <why>.`. The password isn't checked for it,
+    so it isn't a failed login. The server logs the reason.
+  - The login reply's set row now always holds one drawable set. Data stored by older versions is sent only if its
+    first entry is one; otherwise the deer wears no spells (`0,0,0,0`). `account list` shows what is sent.
+
 ## 0.7.0 (early)
 - **Fawns.** A new account's deer is a fawn for 30 days, then grows into an adult by itself. The login reply's age
   row says `2` (the client draws a fawn: body, antlers, sounds, motion) during that time, then the stored age (`4`).

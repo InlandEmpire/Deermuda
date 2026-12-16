@@ -84,7 +84,7 @@ podman unshare chown -R 10001:10001 ~/Deermuda/docker-data
 **3. Build the image** (it downloads the Rust image and the crates, and takes a few minutes):
 ```sh
 cd ~/Deermuda
-podman build -t deermuda:0.7.0 .
+podman build -t deermuda:0.8.0 .
 ```
 
 **4. First run, in the foreground with the console.** Type `help`; Ctrl+C stops it:
@@ -94,7 +94,7 @@ podman run --rm -it --name deermuda --init \
   -v ~/Deermuda/docker-data:/data:Z \
   --read-only --tmpfs /tmp:size=16m --cap-drop=all --security-opt no-new-privileges \
   --memory=512m --cpus=1 --pids-limit=64 --ulimit nofile=4096:4096 \
-  localhost/deermuda:0.7.0
+  localhost/deermuda:0.8.0
 ```
 Expect `network variables loaded from the game's networkValues.cgr`, a line with `key fingerprint SHA256:...` and
 `console ready`. If it stops with `cannot read networkValues.cgr`, check step 2 (the path and the `chown`).
@@ -130,10 +130,13 @@ Stop with `systemctl --user stop deermuda`.
 - Fawns: a new account's deer is a fawn for 30 days, unless the player unticks the launcher's "Start as fawn". Change
   the time with `-e DEERMUDA_FAWN_DAYS=14` (or `Environment=DEERMUDA_FAWN_DAYS=14` in the unit); `0` makes new
   accounts start as adults. For one account: `account set <name> fawn <days|off>`.
+- Players choosing their set in the launcher (from a set file on their PC; only four checked numbers reach the
+  server) is on by default. Switch it off with `-e DEERMUDA_CUSTOM_SETS=false` (or `Environment=` in the unit). The
+  game's own "save set" keeps working, with the same check.
 - The interactive console (`who`, `kick`, `power ...`) needs a terminal, which a systemd service doesn't have. For
   a session with the console, stop the service and run step 4 with `-dit` instead of `--rm -it`. Then use
   `podman attach deermuda`, and detach with Ctrl+P, Ctrl+Q.
-- Updating: `git pull`, `podman build -t deermuda:0.7.0 .`, `systemctl --user restart deermuda`. If the
+- Updating: `git pull`, `podman build -t deermuda:0.8.0 .`, `systemctl --user restart deermuda`. If the
   version number changed, also update `Image=` in the unit and the tag.
 
 **Client addresses:** Podman's default rootless networking on current Fedora (pasta) keeps the players' real

@@ -115,9 +115,29 @@ Guessed / unknown: see docs/PROTOCOL.md section 5 (login PHP formats, game-level
   the game logs in by itself.
 - Reverse-proxy support and every nginx setup removed: with the launcher, any login port works.
 
+## Session 9 (2026-12-15): sets (0.8.0)
+- A set is the four spells a deer wears. Read from the client's graphs:
+  - how the game saves a set (top of each stack, only the antlers with decimals) and loads it (row 2, entry 0, into
+    emptied stacks);
+  - what each value draws (`deermuda-interop` `spells`);
+  - which layer of a set file the game shows.
+- Players' set files (passed around for use with tricks on the original server) all read and give drawable sets.
+  Deermuda supports them without any trick: Deermuda-Client-Launcher 0.8.0 reads a set file on the player's PC and
+  sends four numbers to `POST /deermuda/set`. One strict check covers that, the game's own save and the console.
+- Verified:
+  - unit tests;
+  - an end-to-end run against a local server: launcher CLI, the game's save through the bridge, plain HTTP, console,
+    switched off;
+  - the launcher's window, hidden.
+  
+  **Not yet seen in game:** that a chosen set shows after the next login, and that decimal pelts (9.6875) draw as
+  intended when they come from the server.
+
 ## Next
 1. Check the launcher's Play in game (automatic login through the bridge).
 2. Check the new symbols in game (a few per position range, and `2...`/`3...`/`4...`).
+2b. Check sets in game: one chosen in the launcher shows after the next login; a decimal pelt (9.6875).
+    Then consider checking the appearance values in the relay against the same ranges.
 3. Try `power` commands in game (which values look right per power); emotes/actions/spells between two clients.
 4. Admin players as authors (e.g. Twin Gods around an admin's deer: `power twingods <slot> as <slot>`).
 5. Ename soul events: decide/implement server behaviour (Message from Server 2/3, souls counters).

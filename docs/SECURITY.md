@@ -54,7 +54,7 @@ console (stdin; `docker attach`).
 - **Client addresses** are always the connection's own. `X-Forwarded-For` and similar headers are ignored, so a
   client can't pick the address the limits count against (there is no reverse-proxy support).
 - **Methods and paths:** over TLS, GET and HEAD for the login and spell-saving endpoints, POST only for the
-  launcher's `/deermuda/session`, `/deermuda/logout` and `/deermuda/symbol` (below). Without TLS, all of them are
+  launcher's `/deermuda/session`, `/deermuda/logout`, `/deermuda/symbol` and `/deermuda/set` (below). Without TLS, all of them are
   refused (see [No plain logins](#encrypted-login-deermuda-client-launcher)). No files are served; every other path
   is a 404.
 - **Request bodies:** at most 1 KB, and they must arrive within the same 20 s as the head. Chunked bodies,
@@ -67,6 +67,29 @@ console (stdin; `docker attach`).
   - accepts only symbols the game can draw, and only if no other account has that symbol;
   - can be switched off (`[accounts] custom_symbols = false` or `DEERMUDA_CUSTOM_SYMBOLS=false`);
   - the body (with the password) is never logged.
+- **Sets** (the four spells a deer wears; `/deermuda/set`, Deermuda-Client-Launcher's "Use set"):
+  - **No file upload.** The server never receives, stores or serves a file. The launcher reads the player's set file
+    (`SpellData.cgr`) on their own PC and sends only four numbers in the 1 KB form. Set files contain game logic,
+    so they are never passed to another player's game either.
+  - **One check for every way in.** The launcher's form, the game's own save (`saveplayerdata.php`) and the
+    console's `account set <name> spells` all go through `deermuda_interop::spells::check_set`. It accepts exactly
+    four comma-separated plain decimal numbers: digits with at most one point, at most 3 digits before it, and no
+    sign, exponent, `;`, line break or other character. Each must be a value the game draws:
+    - antlers: 0-31 or 40, or 1.01-1.03;
+    - masks: 0-31 or 40;
+    - pelts: 0-41 (4 decimals);
+    - shapeshifts: 0-30.
+  
+    Anything else is refused whole and nothing is stored. Stored sets are kept in their shortest spelling, and the
+    login reply only ever sends one set that passes the same check, so nothing stored can add rows to it.
+  - The set is checked before the login: a refused set doesn't check the password and isn't a failed login.
+    Otherwise it is handled like "Set symbol": password or launcher token, the same lockout, TLS only, never creates
+    an account, the same answer for an unknown name and a wrong password.
+  - The launcher's part can be switched off (`[accounts] custom_sets = false` or `DEERMUDA_CUSTOM_SETS=false`); the
+    game's own save is always taken and checked.
+  - **Not covered:** what other players see comes from the appearance values each game sends during play, which
+    the server passes on without checking these ranges. A modified game could still show other values. Checking
+    them in the relay is possible future work.
 - **Unique symbols:** the database refuses two accounts with the same symbol, and `AQet` and `1AQet` count as the
   same. A symbol-like text (4-5 letters or digits) is only shown in game after a web login for it, so nobody can
   wear someone else's symbol.

@@ -96,7 +96,7 @@ pub mod login {
     pub const FAWN_AGE: i64 = 2;
     /// How long a new account is a fawn by default (`[accounts] fawn_days`).
     pub const DEFAULT_FAWN_DAYS: u32 = 30;
-    /// Spell data row: antlers, mask, skin, body.
+    /// Spell data row ([`crate::spells`]): no spells (antlers, mask, pelt, shapeshift).
     pub const DEFAULT_SPELLS: &str = "0,0,0,0";
     /// Ticket row: no festival ticket.
     pub const NO_TICKET: &str = "0";
@@ -138,6 +138,118 @@ pub mod symbol {
 
     /// How many different symbols exist per glyph set.
     pub const PER_GENERATION: usize = 15 * 15 * 15 * 15;
+}
+
+/// A player's set: the spells their deer wears. It is the login reply's spell row and what the client's "Save set to
+/// server" sends (`saveplayerdata.php?..&spellData=`): `antlers,mask,pelt,shapeshift`, one number each. The client
+/// saves the top spell of each of its four spell stacks (antlers with their decimals, the others as whole numbers),
+/// and at login it empties the stacks and puts these four in (only the first `;` entry is read). Each number is looked
+/// up in the client's own drawing tables:
+/// - antlers and masks: types 0-31 and 40 (the client draws `FLOOR(value)`); antler type 1 carries a decoration in
+///   hundredths (`ROUND(FRAC(value)*100)`): 1.01, 1.02, 1.03;
+/// - pelts: the client draws pelt texture `ROUND(value)`, 0 to its "Number of Skins" (41); a fraction (a pelt part
+///   way through fading in, such as 9.0625) is part of some players' sets and kept;
+/// - shapeshifts (body types): 0-30.
+///
+/// [`check_set`] accepts exactly these, so a stored set is always one the client can draw.
+pub mod spells {
+    /// The four values of a set, in the order of the spell row.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Slot {
+        Antlers,
+        Mask,
+        Pelt,
+        Shapeshift,
+    }
+
+    impl Slot {
+        pub const ALL: [Slot; 4] = [Slot::Antlers, Slot::Mask, Slot::Pelt, Slot::Shapeshift];
+
+        pub fn name(self) -> &'static str {
+            match self {
+                Slot::Antlers => "antlers",
+                Slot::Mask => "mask",
+                Slot::Pelt => "pelt",
+                Slot::Shapeshift => "shapeshift",
+            }
+        }
+
+        /// What the slot accepts, for messages.
+        pub fn allowed(self) -> &'static str {
+            match self {
+                Slot::Antlers => "antlers are 0 to 31 or 40, or 1.01, 1.02 or 1.03 (decorated antlers)",
+                Slot::Mask => "masks are 0 to 31 or 40",
+                Slot::Pelt => "pelts are 0 to 41, with at most 4 decimals",
+                Slot::Shapeshift => "shapeshifts are 0 to 30",
+            }
+        }
+    }
+
+    /// Antler and mask types the client has a drawing for.
+    fn drawn_type(t: u32) -> bool {
+        t <= 31 || t == 40
+    }
+
+    /// The highest pelt texture ("Number of Skins").
+    pub const MAX_PELT: u32 = 41;
+    /// The highest body type.
+    pub const MAX_SHAPESHIFT: u32 = 30;
+
+    /// A plain decimal number (digits, at most one point, no sign or exponent), rounded to 4 decimals: the whole part
+    /// and the decimals without trailing zeros. The client writes antlers with C's `sprintf` (so `2.` or a long float
+    /// such as `1.0299999713897705` are possible); both come out as what they mean (`2`, `1.03`).
+    fn number(v: &str) -> Option<(u32, String)> {
+        let (int, frac) = v.split_once('.').unwrap_or((v, ""));
+        if int.is_empty() || int.len() > 3 || frac.len() > 17 || !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        // in ten-thousandths, rounded half up on the fifth decimal
+        let digit = |i: usize| frac.as_bytes().get(i).map_or(0, |b| u32::from(b - b'0'));
+        let first4 = (0..4).fold(0u32, |a, i| a * 10 + digit(i));
+        let total = int.parse::<u32>().ok()? * 10_000 + first4 + u32::from(digit(4) >= 5);
+        let decimals = format!("{:04}", total % 10_000);
+        Some((total / 10_000, decimals.trim_end_matches('0').to_string()))
+    }
+
+    /// One value of a set: its shortest spelling (`2.` is `2`, `1.030` is `1.03`), or why the client can't draw it.
+    pub fn check(slot: Slot, v: &str) -> Result<String, String> {
+        let bad = || {
+            let shown: String = v.chars().take(24).collect();
+            format!("{} {shown:?} can't be drawn by the game ({})", slot.name(), slot.allowed())
+        };
+        // spaces only: a line break (or anything else) is never part of a set
+        let (int, dec) = number(v.trim_matches(' ')).ok_or_else(bad)?;
+        let ok = match slot {
+            Slot::Antlers => (dec.is_empty() && drawn_type(int)) || (int == 1 && matches!(dec.as_str(), "01" | "02" | "03")),
+            Slot::Mask => dec.is_empty() && drawn_type(int),
+            Slot::Pelt => int < MAX_PELT || (int == MAX_PELT && dec.is_empty()),
+            Slot::Shapeshift => dec.is_empty() && int <= MAX_SHAPESHIFT,
+        };
+        if !ok {
+            return Err(bad());
+        }
+        Ok(if dec.is_empty() { int.to_string() } else { format!("{int}.{dec}") })
+    }
+
+    /// A whole set, `antlers,mask,pelt,shapeshift` (e.g. `30,30,40,0`): its shortest spelling, or why not.
+    pub fn check_set(s: &str) -> Result<String, String> {
+        if s.len() > 96 {
+            return Err("a set is four numbers: antlers,mask,pelt,shapeshift".into());
+        }
+        let parts: Vec<&str> = s.split(',').collect();
+        if parts.len() != 4 {
+            return Err("a set is four numbers: antlers,mask,pelt,shapeshift (e.g. 30,30,40,0)".into());
+        }
+        let mut out = Vec::with_capacity(4);
+        for (slot, v) in Slot::ALL.iter().zip(parts) {
+            out.push(check(*slot, v)?);
+        }
+        Ok(out.join(","))
+    }
+
+    /// How to write a set, for messages.
+    pub const FORMAT_HELP: &str = "a set is antlers,mask,pelt,shapeshift (e.g. 30,30,40,0): antlers and masks 0-31 or 40 \
+         (antlers also 1.01-1.03), pelts 0-41 (up to 4 decimals), shapeshifts 0-30";
 }
 
 /// The HTTP side: paths a patched client requests from the server it was pointed at.
@@ -249,5 +361,46 @@ mod tests {
         assert_eq!(canonical(b"3AQet").as_deref(), Some("3AQet"));
         assert_eq!(canonical(b"zzzz"), None);
         assert_eq!(parse(b"4Ods7"), Some((4, *b"Ods7")));
+    }
+
+    #[test]
+    fn sets() {
+        use spells::*;
+        // what the game sends and saves, in their shortest spelling
+        assert_eq!(check_set("2.,6,19,18").as_deref(), Ok("2,6,19,18"));
+        assert_eq!(check_set(login::DEFAULT_SPELLS).as_deref(), Ok("0,0,0,0"));
+        assert_eq!(check_set("1.0299999713897705,31,9.6875,4").as_deref(), Ok("1.03,31,9.6875,4"), "a float printed long");
+        assert_eq!(check_set("1.030,040,9.06250,30").as_deref(), Ok("1.03,40,9.0625,30"));
+        assert_eq!(check_set(" 9 , 9 ,7,0").as_deref(), Ok("9,9,7,0"));
+        // the sets in players' SpellData files (as the launcher reads them): all drawable
+        for s in ["9,10,20,0", "10,1,14,0", "9,20,20,0", "12,27,9.6875,4", "9,9,17,0", "9,9,7,0", "9,9,14,0", "9,9,2,0", "10,1,9,0", "9,10,9,0", "17,17,9.0625,17", "14,10,2,4", "31,3,9,0", "31,17,2,0", "31,31,41,0", "21,21,31,17", "0,19,40,0", "9,9,30,0", "30,17,7,0", "30,30,40,0", "1.01,1,1,1", "1.02,1,1,1"] {
+            assert_eq!(check_set(s).as_deref(), Ok(s));
+        }
+        // rounded to 4 decimals first, so the stored value is always a drawable one
+        assert_eq!(check(Slot::Pelt, "41.00004").as_deref(), Ok("41"));
+        assert_eq!(check(Slot::Pelt, "40.99995").as_deref(), Ok("41"));
+        assert_eq!(check(Slot::Antlers, "1.02999").as_deref(), Ok("1.03"));
+        assert_eq!(check(Slot::Antlers, "1.030000").as_deref(), Ok("1.03"));
+        // the edges of each slot
+        for (slot, ok, bad) in [
+            (Slot::Antlers, &["0", "31", "40", "1.01", "1.02", "1.03", "1.", "1.0"][..], &["32", "39", "41", "1.04", "1.1", "2.01", "0.5", "31.99995", "-1", "1e1", "+1", "", ".5", "1.2.3", "nan", "inf", "0x1", "1,0", "１", "1.0000000000000000001"][..]),
+            (Slot::Mask, &["0", "31", "40", "007"], &["32", "41", "1.01", "31.5", "1000", "9999"]),
+            (Slot::Pelt, &["0", "41", "40.9999", "9.0625", "9.6875", "0.5"], &["41.5", "42", "99", "41.00005", "-0.5"]),
+            (Slot::Shapeshift, &["0", "4", "17", "30"], &["31", "40", "17.5", "4.01"]),
+        ] {
+            for v in ok {
+                assert!(check(slot, v).is_ok(), "{slot:?} {v:?}");
+            }
+            for v in bad {
+                let e = check(slot, v).unwrap_err();
+                assert!(e.starts_with(slot.name()) && e.contains(slot.allowed()), "{e}");
+            }
+        }
+        // exactly four values, one set
+        for bad in ["", "1,2,3", "1,2,3,4,5", "1,2,3,4;5,6,7,8", "1,2,3,4\n", "1,2,3,4\r\nEvil", "1;2;3;4", &"1".repeat(200)] {
+            assert!(check_set(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_set("1,2,3,99").unwrap_err().contains("shapeshift"));
+        assert!(check_set("1,2,3").unwrap_err().contains("antlers,mask,pelt,shapeshift"));
     }
 }

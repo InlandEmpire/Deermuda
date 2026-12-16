@@ -53,6 +53,7 @@ answers, HTTP status says what happened):
 | `/deermuda/session` (TLS only) | `name`, `token` | 200 the same lines (session still open); 403 ended |
 | `/deermuda/logout` (TLS only) | `name`, `token` | 200 |
 | `/deermuda/symbol` (TLS only) | `name`, `pass` (the password or the token), `symbol` | 200; 400 not drawable; 403 wrong login or off; 409 taken; 429 |
+| `/deermuda/set` (TLS only, 0.8.0) | `name`, `pass` (the password or the token), `set` (`a,m,s,b`, section 6) | 200 changed or unchanged; 400 not drawable; 403 wrong login or off; 429 |
 
 **TLS:** 1.3 only, the only way to log in; told apart from plain HTTP by the first byte (`0x16`). Over plain HTTP the
 game's login and spell-saving endpoints answer `Log in with Deermuda-Client-Launcher.` without checking anything, and
@@ -170,14 +171,35 @@ Network Value = f32, Network Matrix = 4x4 f32 (64 bytes), Network Text = C strin
      `A!=2`). The game's own Options only offer a "Fawn?" checkbox when the real age is >= 4 (adults may look like
      a fawn), so a fawn stays one until the server sends 4. Guests are set to 4. The `Registered val` / date channels
      next to it (YYYYMMDD) are not wired in. [obs] A login answered with 2 draws a fawn (checked with the real game).
-   - row 2: spell data: entries split on `;`, columns `,`: antlers, mask, skin, body
+   - row 2: the set: entries split on `;`, columns `,`: antlers, mask, skin (pelt), body (shapeshift). [cli]
+     UserDataManager.cgr reads only entry 0: it empties the client's four spell stacks (the one-column tables
+     `Spell Antlers/Mask/Skin/Body Inventory`, column `Type`, last row = top) and puts one value in each. This happens
+     on every login, and with "load set from server" in the game's settings. Deermuda sends exactly one entry.
+     What the client can draw, read from its drawing graphs:
+     - antlers (PlayerAntlers): type `FLOOR(v)`, 0-31 and 40. Type 1 has a decoration in hundredths
+       (`ROUND(FRAC(v)*100)`: 1.01, 1.02, 1.03);
+     - masks (PlayerMask): 0-31 and 40;
+     - pelts: the body type sent to others is `shapeshift + pelt*0.01`, and the texture `ROUND(FRAC(..)*100)`, 0 to
+       "Number of Skins" (41). Fractions such as 9.0625 and 9.6875 occur in players' set files and round to a
+       texture;
+     - shapeshifts (PlayerAvatar): 0-30 (0 is drawn as the deer, 4).
+     
+     `deermuda_interop::spells` holds these ranges.
    - row 3: ticket (`0` = none)
 2. The client then sets its own `password text` (group LoginDetails) to `ClientBasedLogin\r\n<symbol>` and its
    `login text` to the name, and waits until **its slot's `symbol text` equals the symbol**. Only the server
    writes `symbol text`, so the server must publish it; Deermuda does (q3d_server `LoginVars`). Guests' symbol is
    `no symbol`, set by the client.
-3. Spells are saved with `GET /TheEndlessForest/register/saveplayerdata.php?name=..&pass=..&spellData=a,m,s,b`
-   (e.g. `2.,6,19,18`); the reply body is not inspected beyond download success [hyp]. Deermuda answers `OK`.
+3. The game's "save set" sends `GET /TheEndlessForest/register/saveplayerdata.php?name=..&pass=..&spellData=a,m,s,b`
+   (e.g. `2.,6,19,18`). [cli] It sends the top of each stack: antlers through `sprintf` (decimals kept, hence `2.`),
+   the other three as whole numbers, so a decimal pelt is saved without its decimals. The reply body is not
+   inspected beyond download success [hyp]. Deermuda answers `OK`. A set that isn't four drawable numbers is
+   answered `Set not saved: <why>.` and not stored.
+4. Set files [cli]: a player's `userdata\SpellData.cgr` is the client's own graph (load and save logic plus the four
+   stacks), so it is never passed to the client from outside. Deermuda-Client-Launcher only reads the stacks' numbers
+   from one and sends a set to `/deermuda/set`. After loading such a file, the client shows the antlers and mask
+   second from the top of their stacks, and the pelt and shapeshift on top. The launcher preselects these and lets
+   the player choose any other spell of a stack.
 
 ## 7. World state and server-driven features [cli]
 - Clients read the server-owned PlayerData columns at row 0: Graves Configuration, Stones Configuration (text:

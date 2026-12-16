@@ -8,9 +8,11 @@
 //!          or `Wrong password.` / `Please register.`
 //!   row 1: age (integer; 4 = adult, what every player had in the captured session; 2 = fawn: a new account is
 //!          one for `[accounts] fawn_days`, unless the player opted out when it was made)
-//!   row 2: spell data, entries split on `;`, columns `antlers,mask,skin,body`
+//!   row 2: the player's set, `antlers,mask,pelt,shapeshift` (`deermuda_interop::spells`; the client would split
+//!          entries on `;`, the server only ever sends one)
 //!   row 3: festival ticket (`0` = none)
-//! Spells are saved with `register/saveplayerdata.php?name=<n>&pass=<p>&spellData=<a,m,s,b>`.
+//! The game saves the set with `register/saveplayerdata.php?name=<n>&pass=<p>&spellData=<a,m,s,b>`; the launcher can
+//! choose it too ([`Accounts::save_set`]). Either way only a set the game can draw is stored, in its shortest spelling.
 //!
 //! Sessions: Deermuda-Client-Launcher logs in once with the password (over TLS) and gets a random session token.
 //! Its bridge then sends that token as `pass` for the game's requests (over TLS too), so the password itself never
@@ -23,7 +25,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 pub use deermuda_interop::login::{DEFAULT_AGE, DEFAULT_FAWN_DAYS, DEFAULT_SPELLS, FAWN_AGE, NO_TICKET};
-use deermuda_interop::symbol;
+use deermuda_interop::{spells, symbol};
 
 /// The default database file name before 0.4.0.
 const LEGACY_DB: &str = "tef-accounts.sqlite";
@@ -79,6 +81,13 @@ impl Account {
     pub fn fawn_days_left(&self, now: i64) -> Option<i64> {
         (now < self.fawn_until).then(|| (self.fawn_until - now + DAY - 1) / DAY)
     }
+
+    /// The set the game is told the deer wears: the stored one in its shortest spelling. Data stored before 0.8.0
+    /// was only filtered: its first entry if that is a set the game can draw, else no spells.
+    pub fn worn_set(&self) -> String {
+        let first = self.spell_data.split(';').next().unwrap_or_default();
+        spells::check_set(first).unwrap_or_else(|_| DEFAULT_SPELLS.to_string())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +108,7 @@ impl Login {
     /// The reply at `now` (unix seconds): the age row says fawn while the account is in its fawn time.
     pub fn response_at(&self, now: i64) -> String {
         match self {
-            Login::Ok(a) | Login::Created(a) => format!("{}\n{}\n{}\n{}\n", a.symbol, a.age_at(now), a.spell_data, a.ticket),
+            Login::Ok(a) | Login::Created(a) => format!("{}\n{}\n{}\n{}\n", a.symbol, a.age_at(now), a.worn_set(), a.ticket),
             Login::WrongPassword => format!("{}\n", deermuda_interop::login::WRONG_PASSWORD),
             Login::Unknown => format!("{}\n", deermuda_interop::login::PLEASE_REGISTER),
         }
@@ -273,6 +282,19 @@ pub enum SetSymbol {
     Invalid,
     /// Another account has it.
     Taken(String),
+}
+
+/// What happened to a request to save a player's set (the game's own save, or the launcher's).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveSet {
+    /// Stored (`old` is what the deer wore before).
+    Changed { old: String, new: String },
+    /// The account already has this set.
+    Unchanged(String),
+    /// Unknown name or wrong password (not told apart).
+    BadLogin,
+    /// Not a set the game can draw: why (nothing was stored, the login wasn't checked).
+    Invalid(String),
 }
 
 fn valid_name(s: &str) -> bool {
@@ -555,9 +577,13 @@ impl Accounts {
             };
             return self.db.execute("UPDATE accounts SET fawn_until = ?2 WHERE name = ?1", params![name, until]).map(|n| n > 0).map_err(|e| e.to_string());
         }
+        if field == "spells" {
+            // the same check as the game's own save and the launcher's
+            let s = spells::check_set(value).map_err(|e| format!("{e}; {}", spells::FORMAT_HELP))?;
+            return self.db.execute("UPDATE accounts SET spell_data = ?2 WHERE name = ?1", params![name, s]).map(|n| n > 0).map_err(|e| e.to_string());
+        }
         let col = match field {
             "age" => "age",
-            "spells" => "spell_data",
             "ticket" => "ticket",
             _ => return Err(format!("unknown field {field} (symbol, age, spells, ticket, fawn)")),
         };
@@ -658,15 +684,35 @@ impl Accounts {
         }
     }
 
-    /// saveplayerdata.php. Returns false if the credentials are wrong.
-    pub fn save_spells(&self, name: &str, password: &str, spell_data: &str, secure: bool) -> bool {
-        match self.check(name, password, secure) {
-            Ok(Some(Ok(a))) => {
-                // the game sends e.g. "2.,6,19,18"; it is echoed back in the login reply, so keep it short and clean
-                let clean: String = spell_data.chars().filter(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | ';' | '-')).take(256).collect();
-                self.db.execute("UPDATE accounts SET spell_data = ?2 WHERE name = ?1", params![a.name, clean]).map(|n| n > 0).unwrap_or(false)
+    /// A player saves their set: the game's saveplayerdata.php (e.g. `2.,6,19,18`), or the launcher. With their
+    /// password, or a session token when `secure`. Only a set the game can draw is stored (in its shortest spelling,
+    /// `2,6,19,18`); anything else is refused before the login is even checked. Never creates an account.
+    pub fn save_set(&self, name: &str, password: &str, set: &str, secure: bool) -> SaveSet {
+        let new = match spells::check_set(set) {
+            Ok(s) => s,
+            Err(why) => return SaveSet::Invalid(why),
+        };
+        let a = match self.check(name, password, secure) {
+            Ok(Some(Ok(a))) => a,
+            Ok(_) => return SaveSet::BadLogin,
+            Err(e) => {
+                tracing::error!("account database error: {e}");
+                return SaveSet::BadLogin;
             }
-            _ => false,
+        };
+        if a.spell_data == new {
+            return SaveSet::Unchanged(new);
+        }
+        let old = a.worn_set();
+        match self.db.execute("UPDATE accounts SET spell_data = ?2 WHERE name = ?1", params![a.name, new]) {
+            // the same set, stored before 0.8.0 in another spelling
+            Ok(1) if old == new => SaveSet::Unchanged(new),
+            Ok(1) => SaveSet::Changed { old, new },
+            Ok(_) => SaveSet::BadLogin,
+            Err(e) => {
+                tracing::error!("account database error: {e}");
+                SaveSet::BadLogin
+            }
         }
     }
 }
@@ -722,9 +768,48 @@ mod tests {
         assert!(a.create(" padded", "pw", None).is_err());
         assert!(a.create("Long", &"p".repeat(MAX_PASSWORD + 1), None).is_err());
         assert!(matches!(a.login("Old", &"p".repeat(MAX_PASSWORD + 1), false, false), Login::WrongPassword));
-        // spell data is reduced to what the game sends
-        assert!(a.save_spells("Old", "pw", "2.,6,19,18\r\nEvil", false));
-        assert_eq!(a.get("Old").unwrap().unwrap().spell_data, "2.,6,19,18");
+        // a set that isn't only four drawable numbers is refused whole
+        assert!(matches!(a.save_set("Old", "pw", "2.,6,19,18\r\nEvil", false), SaveSet::Invalid(_)));
+        assert_eq!(a.get("Old").unwrap().unwrap().spell_data, DEFAULT_SPELLS);
+    }
+
+    #[test]
+    fn sets() {
+        let a = Accounts::in_memory().unwrap();
+        a.create("Deer", "pw", Some("AQet")).unwrap();
+        let worn = |a: &Accounts| a.get("Deer").unwrap().unwrap().worn_set();
+        // the game's own save (antlers with a trailing point), stored and sent back in the shortest spelling
+        assert_eq!(a.save_set("Deer", "pw", "2.,6,19,18", false), SaveSet::Changed { old: "0,0,0,0".into(), new: "2,6,19,18".into() });
+        assert_eq!(a.get("Deer").unwrap().unwrap().spell_data, "2,6,19,18");
+        assert_eq!(a.save_set("Deer", "pw", "2,6,19,18", false), SaveSet::Unchanged("2,6,19,18".into()));
+        // decorated antlers and a pelt part way through fading in
+        assert!(matches!(a.save_set("deer", "pw", "1.03,10,9.6875,4", false), SaveSet::Changed { .. }));
+        assert_eq!(worn(&a), "1.03,10,9.6875,4");
+        // refused without checking the login (so it counts as no failed login), nothing changes
+        for bad in ["99,0,0,0", "1,2,3", "1,2,3,4;5,6,7,8", "1,2,3,4\n0", "-1,0,0,0", "1e3,0,0,0", "", "0,0,0,31"] {
+            let SaveSet::Invalid(why) = a.save_set("Deer", "nope", bad, false) else { panic!("{bad:?}") };
+            assert!(!why.is_empty() && !why.contains('\n'), "{why}");
+        }
+        assert_eq!(worn(&a), "1.03,10,9.6875,4");
+        assert_eq!(a.save_set("Deer", "nope", "0,0,0,0", false), SaveSet::BadLogin);
+        assert_eq!(a.save_set("Nobody", "pw", "0,0,0,0", false), SaveSet::BadLogin);
+        assert!(a.get("Nobody").unwrap().is_none(), "never creates an account");
+        // the console: the same check
+        let e = a.set_field("Deer", "spells", "41,0,0,0").unwrap_err();
+        assert!(e.contains("antlers") && e.contains("e.g. 30,30,40,0"), "{e}");
+        assert_eq!(a.set_field("Deer", "spells", "30,30,40,0"), Ok(true));
+        assert_eq!(worn(&a), "30,30,40,0");
+        // what older servers stored (only filtered) is sent only if it is a drawable set
+        for (stored, sent) in [("2.,6,19,18", "2,6,19,18"), ("9,9,7,0;1,1,1,1", "9,9,7,0"), ("-5,,;;", "0,0,0,0"), ("99,99,99,99", "0,0,0,0"), ("", "0,0,0,0")] {
+            a.db.execute("UPDATE accounts SET spell_data = ?1 WHERE name = 'Deer'", params![stored]).unwrap();
+            assert_eq!(worn(&a), sent, "{stored:?}");
+            let Login::Ok(acc) = a.login("Deer", "pw", false, false) else { panic!() };
+            assert_eq!(Login::Ok(acc).response_at(0), format!("AQet\n4\n{sent}\n0\n"));
+        }
+        // the same set in an old spelling: stored anew, but unchanged
+        a.db.execute("UPDATE accounts SET spell_data = '2.,6,19,18' WHERE name = 'Deer'", []).unwrap();
+        assert_eq!(a.save_set("Deer", "pw", "2,6,19,18", false), SaveSet::Unchanged("2,6,19,18".into()));
+        assert_eq!(a.get("Deer").unwrap().unwrap().spell_data, "2,6,19,18");
     }
 
     #[test]
@@ -741,9 +826,9 @@ mod tests {
             Login::Ok(x) => assert_eq!(Login::Ok(x).response(), "FTiy\n4\n0,0,0,0\n0\n"),
             l => panic!("{l:?}"),
         }
-        assert!(a.save_spells("deer", "pw", "2.,6,19,18", false));
-        assert!(!a.save_spells("deer", "bad", "1,1,1,1", false));
-        assert_eq!(a.get("deer").unwrap().unwrap().spell_data, "2.,6,19,18");
+        assert!(matches!(a.save_set("deer", "pw", "2.,6,19,18", false), SaveSet::Changed { .. }));
+        assert_eq!(a.save_set("deer", "bad", "1,1,1,1", false), SaveSet::BadLogin);
+        assert_eq!(a.get("deer").unwrap().unwrap().spell_data, "2,6,19,18");
         assert!(!a.get("deer").unwrap().unwrap().admin, "accounts start as non-admin");
         assert!(a.set_admin("deer", true).unwrap());
         assert!(a.is_admin("DEER"));
@@ -865,8 +950,8 @@ mod tests {
         assert!(matches!(a.login("DEER", &token, false, true), Login::Ok(_)), "names are case-insensitive");
         assert_eq!(a.login("Deer", &token, false, false), Login::WrongPassword, "never over plain HTTP");
         assert_eq!(a.login("Fawn", &token, false, true), Login::WrongPassword, "only for its own account");
-        assert!(a.save_spells("Deer", &token, "1,2,3,4", true));
-        assert!(!a.save_spells("Deer", &token, "1,2,3,4", false));
+        assert!(matches!(a.save_set("Deer", &token, "1,2,3,4", true), SaveSet::Changed { .. }));
+        assert_eq!(a.save_set("Deer", &token, "1,2,3,5", false), SaveSet::BadLogin);
         assert!(matches!(a.set_symbol("Deer", &token, "CSgv", true), SetSymbol::Changed { .. }));
         assert_eq!(a.set_symbol("Deer", &token, "AQet", false), SetSymbol::BadLogin);
         // the password still works too

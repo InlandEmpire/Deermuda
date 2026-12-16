@@ -2,7 +2,7 @@
 services:
   deermuda:
     build: .
-    image: deermuda:0.7.0
+    image: deermuda:0.8.0
     container_name: deermuda
     restart: unless-stopped
     init: true
@@ -16,6 +16,9 @@ services:
       # Players may choose their own symbol with Deermuda-Client-Launcher ("Set symbol"). "false" switches it off;
       # the launcher then tells them this server doesn't allow it.
       DEERMUDA_CUSTOM_SYMBOLS: "true"
+      # Players may choose their set in the launcher, from a set file on their computer (only four checked numbers
+      # reach the server). "false": only the game's own "save set".
+      DEERMUDA_CUSTOM_SETS: "true"
       # A new account's deer is a fawn for this many days (players can opt out in the launcher); "0": adults.
       DEERMUDA_FAWN_DAYS: "30"
     volumes:

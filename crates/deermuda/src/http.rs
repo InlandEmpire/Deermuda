@@ -2,7 +2,7 @@
 //! - TLS 1.3 ([`crate::tls`]): Deermuda-Client-Launcher's encrypted connection, the only way to log in. Its bridge
 //!   carries the game's login and spell-saving requests over it (with a session token instead of the password), and
 //!   the launcher's own endpoints live here: [`SESSION_PATH`] (log in), [`LOGOUT_PATH`], [`SYMBOL_PATH`] (choose
-//!   your symbol).
+//!   your symbol), [`SET_PATH`] (choose your set).
 //! - plain HTTP: what a game that wasn't started by the launcher sends. Its login and spell saving are refused
 //!   without looking at the password; the game shows [`PLAIN_REFUSED`].
 //!
@@ -17,7 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
 
-use crate::accounts::{Accounts, Login, Session, SetSymbol};
+use crate::accounts::{Accounts, Login, SaveSet, Session, SetSymbol};
 use crate::guard::{LoginTokens, Throttle};
 use deermuda_interop::{login, symbol, web};
 
@@ -43,6 +43,10 @@ pub const LOGOUT_PATH: &str = "/deermuda/logout";
 /// Choose your symbol: `name`, `pass` (password, or the session token over TLS), `symbol` -> 200 changed or
 /// unchanged, 400 not a drawable symbol, 403 wrong login or switched off, 409 taken, 429 locked out.
 pub const SYMBOL_PATH: &str = "/deermuda/symbol";
+/// Choose your set: `name`, `pass` (password, or the session token over TLS), `set` (`antlers,mask,pelt,shapeshift`,
+/// four numbers; the launcher reads them from a set file on the player's computer, the file itself is never sent)
+/// -> 200 changed or unchanged, 400 not a set the game can draw, 403 wrong login or switched off, 429 locked out.
+pub const SET_PATH: &str = "/deermuda/set";
 
 /// What the game is told when its login arrives over plain HTTP (not through the launcher).
 pub const PLAIN_REFUSED: &str = "Log in with Deermuda-Client-Launcher.";
@@ -53,6 +57,9 @@ pub struct Site {
     pub auto_register: bool,
     /// Players may choose their own symbol at [`SYMBOL_PATH`] (`[accounts] custom_symbols`).
     pub custom_symbols: bool,
+    /// Players may choose their set at [`SET_PATH`] (`[accounts] custom_sets`). The game's own "save set" is always
+    /// taken (with the same check).
+    pub custom_sets: bool,
     pub throttle: Arc<Throttle>,
     /// Successful web logins, so the game server only publishes symbols that a login produced.
     pub tokens: Arc<LoginTokens>,
@@ -62,7 +69,7 @@ pub struct Site {
 
 impl Site {
     pub fn new(accounts: Option<Arc<Mutex<Accounts>>>, auto_register: bool) -> Site {
-        Site { accounts, auto_register, custom_symbols: false, throttle: Arc::default(), tokens: Arc::default(), tls: None }
+        Site { accounts, auto_register, custom_symbols: false, custom_sets: false, throttle: Arc::default(), tokens: Arc::default(), tls: None }
     }
 }
 
@@ -344,16 +351,24 @@ fn php(req: &Request, site: &Site, script: &str, ip: IpAddr, now: Instant) -> Op
             }
             r.response()
         }
-        _ => {
-            if db.save_spells(&name, &pass, &get("spelldata"), req.secure) {
-                info!(name = %shown, "player data saved");
+        // the game's "save set": the same check as the launcher's
+        _ => match db.save_set(&name, &pass, &get("spelldata"), req.secure) {
+            SaveSet::Changed { old, new } => {
+                info!(name = %shown, %old, %new, "set saved by the game");
                 "OK\n".to_string()
-            } else {
+            }
+            SaveSet::Unchanged(_) => "OK\n".to_string(),
+            SaveSet::BadLogin => {
                 warn!(name = %shown, %ip, "saveplayerdata: bad credentials");
                 th.login_failed(now, ip, &name);
                 format!("{}\n", login::WRONG_PASSWORD)
             }
-        }
+            SaveSet::Invalid(why) => {
+                // the password wasn't checked: not a failed login
+                warn!(name = %shown, %ip, "saveplayerdata: set refused: {}", why.escape_debug());
+                format!("Set not saved: {why}.\n")
+            }
+        },
     };
     Some(("200 OK", body.into_bytes(), "text/html"))
 }
@@ -500,6 +515,50 @@ fn choose_symbol(req: &Request, site: &Site, ip: IpAddr, now: Instant) -> Reply 
     }
 }
 
+/// [`SET_PATH`]: a player chooses their set with their account name and password (or session token). Only four
+/// numbers arrive, each checked against what the game can draw ([`deermuda_interop::spells`]); no file is ever
+/// received or stored.
+fn choose_set(req: &Request, site: &Site, ip: IpAddr, now: Instant) -> Reply {
+    let form = match launcher_form(req) {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
+    let Some(accounts) = site.accounts.as_ref() else {
+        return text("403 Forbidden", "This server has no player accounts.");
+    };
+    if !site.custom_sets {
+        info!(%ip, "set change refused: players can't choose their set in the launcher on this server ([accounts] custom_sets)");
+        return text("403 Forbidden", "This server doesn't let players choose their set in the launcher. Save it in the game instead.");
+    }
+    let (name, pass, wanted) = (field(&form, "name"), field(&form, "pass"), field(&form, "set"));
+    if name.is_empty() || pass.is_empty() {
+        return text("400 Bad Request", "Enter your account name and password.");
+    }
+    let shown = name.escape_debug().to_string();
+    let th = &site.throttle;
+    if th.login_blocked(now, ip, &name) {
+        warn!(name = %shown, %ip, "set change refused: too many failed attempts (try again in 15 minutes)");
+        return text("429 Too Many Requests", "Too many failed logins for this account or from your address. Try again in 15 minutes.");
+    }
+    let db = accounts.lock().unwrap_or_else(|e| e.into_inner());
+    match db.save_set(&name, &pass, &wanted, req.secure) {
+        SaveSet::Changed { old, new } => {
+            info!(name = %shown, %old, %new, %ip, "set changed by the player");
+            text("200 OK", &format!("Your set is now {new}. Your deer wears it from your next login."))
+        }
+        SaveSet::Unchanged(s) => text("200 OK", &format!("Your set already is {s}.")),
+        SaveSet::BadLogin => {
+            warn!(name = %shown, %ip, "set change: wrong name or password");
+            th.login_failed(now, ip, &name);
+            text("403 Forbidden", "Wrong account name or password.")
+        }
+        SaveSet::Invalid(why) => {
+            info!(name = %shown, %ip, "set change refused: {}", why.escape_debug());
+            text("400 Bad Request", &format!("Not a set the game can draw: {why}."))
+        }
+    }
+}
+
 fn respond(req: &Request, site: &Site, ip: IpAddr, now: Instant) -> Reply {
     let path = req.target.split(['?', '#']).next().unwrap_or("/");
     if path.eq_ignore_ascii_case(SESSION_PATH) {
@@ -510,6 +569,9 @@ fn respond(req: &Request, site: &Site, ip: IpAddr, now: Instant) -> Reply {
     }
     if path.eq_ignore_ascii_case(SYMBOL_PATH) {
         return choose_symbol(req, site, ip, now);
+    }
+    if path.eq_ignore_ascii_case(SET_PATH) {
+        return choose_set(req, site, ip, now);
     }
     let get = req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD");
     if !get {
@@ -646,6 +708,69 @@ mod tests {
     }
 
     #[test]
+    fn players_choose_their_set() {
+        let accounts = Accounts::in_memory().unwrap();
+        accounts.create("Deer", "pw", Some("AQet")).unwrap();
+        accounts.create("Fawn", "pw2", Some("BRfu")).unwrap();
+        let mut site = Site::new(Some(Arc::new(Mutex::new(accounts))), true);
+        site.custom_sets = true;
+        let now = Instant::now();
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        let call = |site: &Site, body: &str| {
+            let (status, body, ctype) = respond(&post_req(SET_PATH, body), site, ip, now);
+            assert_eq!(ctype, "text/plain; charset=utf-8");
+            (status, String::from_utf8(body).unwrap())
+        };
+        let login = |site: &Site, who: &str| String::from_utf8(respond(&get_req(&format!("/TheEndlessForest/register/logingetdata.php?{who}")), site, ip, now).1).unwrap();
+        let (s, b) = call(&site, "name=deer&pass=pw&set=30,30,40,0");
+        assert_eq!((s, b.as_str()), ("200 OK", "Your set is now 30,30,40,0. Your deer wears it from your next login.\n"));
+        // the game's next login puts it on
+        assert_eq!(login(&site, "name=Deer&pass=pw"), "AQet\n4\n30,30,40,0\n0\n");
+        assert_eq!(call(&site, "name=Deer&pass=pw&set=30,30,40,0").1, "Your set already is 30,30,40,0.\n");
+        // percent-encoded, decimals as a set file holds them, in the shortest spelling
+        assert_eq!(call(&site, "name=Deer&pass=pw&set=1.0299999713897705%2C10%2C9.6875%2C4").1, "Your set is now 1.03,10,9.6875,4. Your deer wears it from your next login.\n");
+        assert_eq!(login(&site, "name=Deer&pass=pw"), "AQet\n4\n1.03,10,9.6875,4\n0\n");
+        // anything but four drawable numbers: 400, nothing stored, the password isn't even checked
+        for bad in ["99,0,0,0", "1,2,3", "1,2,3,4;5,6,7,8", "1,2,3,4%0A0", "1,2,3,4%0D%0AEvil", "-1,0,0,0", "0,0,0,31", "QVRS", "%00", ""] {
+            let (s, b) = call(&site, &format!("name=Deer&pass=wrong&set={bad}"));
+            assert!(s == "400 Bad Request" && b.starts_with("Not a set the game can draw: ") && b.matches('\n').count() == 1, "{bad}: {s} {b}");
+        }
+        assert_eq!(login(&site, "name=Deer&pass=pw"), "AQet\n4\n1.03,10,9.6875,4\n0\n");
+        // a whole file as the value: the body limit stops it before anything is read
+        let big = format!("name=Deer&pass=pw&set={}", "1".repeat(MAX_BODY));
+        assert_eq!(parse_request(&format!("POST {SET_PATH} HTTP/1.1\r\nContent-Length: {}", big.len())).unwrap().body_len, Err("413 Content Too Large"));
+        assert_eq!(call(&site, "name=Deer&pass=pw").0, "400 Bad Request");
+        assert_eq!(call(&site, "name=Deer&set=0,0,0,0").0, "400 Bad Request");
+        assert_eq!(call(&site, "name=Deer&pass=nope&set=0,0,0,0"), ("403 Forbidden", "Wrong account name or password.\n".into()));
+        assert_eq!(call(&site, "name=Nobody&pass=pw&set=0,0,0,0"), ("403 Forbidden", "Wrong account name or password.\n".into()));
+        assert!(site.accounts.as_ref().unwrap().lock().unwrap().get("Nobody").unwrap().is_none(), "never registers an account");
+        // only POST, only over TLS
+        assert_eq!(respond(&get_req(&format!("{SET_PATH}?name=Deer&pass=pw&set=0,0,0,0")), &site, ip, now).0, "405 Method Not Allowed");
+        assert_eq!(respond(&plain(post_req(SET_PATH, "name=Deer&pass=pw&set=0,0,0,0")), &site, ip, now).0, "403 Forbidden");
+        // a session token works like the password
+        let b = String::from_utf8(respond(&tls(post_req(SESSION_PATH, "name=Fawn&pass=pw2")), &site, ip, now).1).unwrap();
+        let token = b.lines().find_map(|l| l.strip_prefix("token=")).unwrap().to_string();
+        assert_eq!(call(&site, &format!("name=Fawn&pass={token}&set=21,21,31,17")).0, "200 OK");
+        assert_eq!(login(&site, &format!("name=Fawn&pass={token}")), "BRfu\n4\n21,21,31,17\n0\n");
+        // no accounts at all
+        let none = Site { custom_sets: true, ..Site::new(None, false) };
+        assert_eq!(call(&none, "name=Deer&pass=pw&set=0,0,0,0").1, "This server has no player accounts.\n");
+        // switched off: says so, changes nothing; the game's own save still works (and is checked)
+        site.custom_sets = false;
+        assert_eq!(call(&site, "name=Deer&pass=pw&set=0,0,0,0"), ("403 Forbidden", "This server doesn't let players choose their set in the launcher. Save it in the game instead.\n".into()));
+        assert_eq!(login(&site, "name=Deer&pass=pw"), "AQet\n4\n1.03,10,9.6875,4\n0\n");
+        assert_eq!(String::from_utf8(respond(&get_req("/TheEndlessForest/register/saveplayerdata.php?name=Deer&pass=pw&spellData=9,9,7,0"), &site, ip, now).1).unwrap(), "OK\n");
+        assert_eq!(login(&site, "name=Deer&pass=pw"), "AQet\n4\n9,9,7,0\n0\n");
+        // failed logins here count toward the same lockout as the game's login
+        site.custom_sets = true;
+        for _ in 0..crate::guard::limits::FAILS_PER_NAME {
+            call(&site, "name=Fawn&pass=guess&set=0,0,0,0");
+        }
+        assert_eq!(call(&site, "name=Fawn&pass=pw2&set=0,0,0,0").0, "429 Too Many Requests");
+        assert_eq!(login(&site, "name=Fawn&pass=pw2"), "Wrong password.\n");
+    }
+
+    #[test]
     fn start_as_fawn_from_the_launcher() {
         let site = Site::new(Some(Arc::new(Mutex::new(Accounts::in_memory().unwrap()))), true);
         let now = Instant::now();
@@ -772,7 +897,13 @@ mod tests {
         assert_eq!(call("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=x").1, "Wrong password.\n");
         assert_eq!(call("/TheEndlessForest/register/logingetdata.php?name=Nobody&pass=x").1, "Please register.\n");
         assert_eq!(call("/TheEndlessForest/register/saveplayerdata.php?name=Deer&pass=pw&spellData=2.,6,19,18").1, "OK\n");
-        assert_eq!(call("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=pw").1, "FTiy\n4\n2.,6,19,18\n0\n");
+        assert_eq!(call("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=pw").1, "FTiy\n4\n2,6,19,18\n0\n");
+        // a set the game can't draw is refused, nothing is stored, and it isn't a failed login
+        for bad in ["99,6,19,18", "2,6,19,18;1,1,1,1", "2,6,19,18%0A0", "2,6,19", "%2D1,0,0,0"] {
+            let (s, b) = call(&format!("/TheEndlessForest/register/saveplayerdata.php?name=Deer&pass=wrong&spellData={bad}"));
+            assert!(s == "200 OK" && b.starts_with("Set not saved: ") && b.ends_with(".\n") && b.matches('\n').count() == 1, "{bad}: {b}");
+        }
+        assert!(call("/TheEndlessForest/register/saveplayerdata.php?name=Deer&pass=pw").1.starts_with("Set not saved: "), "no set at all");
         assert_eq!(call("/TheEndlessForest/register/nope.php").0, "404 Not Found");
         // nothing but the endpoints: no startup files, no server_ip.txt, no path tricks
         for p in ["/TheEndlessForest/patches/server_ip.txt", "/TheEndlessForest/News.cgr", "/../etc/passwd", "/%2e%2e/x", "/"] {
@@ -791,7 +922,7 @@ mod tests {
         assert_eq!(plain_call("/TheEndlessForest/register/saveplayerdata.php?name=Deer&pass=pw&spellData=9,9,9,9"), format!("{PLAIN_REFUSED}\n"));
         assert!(!site.tokens.take(Instant::now(), b"FTiy"));
         assert!(site.accounts.as_ref().unwrap().lock().unwrap().get("Newcomer").unwrap().is_none());
-        assert_eq!(call("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=pw").1, "FTiy\n4\n2.,6,19,18\n0\n", "still not locked out");
+        assert_eq!(call("/TheEndlessForest/register/logingetdata.php?name=Deer&pass=pw").1, "FTiy\n4\n2,6,19,18\n0\n", "still not locked out");
     }
 
     #[test]

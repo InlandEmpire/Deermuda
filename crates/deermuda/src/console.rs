@@ -14,6 +14,7 @@ account passwd <name> <password>              also logs the account out of every
 account logout <name>                         log the account out of every launcher (e.g. a lost PC)
 account set <name> <symbol|age|spells|ticket|fawn> <value>
                                               fawn: days from now (the game draws a fawn until then), or off (grown up now)
+                                              spells: the set, antlers,mask,pelt,shapeshift (e.g. 30,30,40,0)
 account admin <name> <on|off>
 account del <name>";
 
@@ -41,7 +42,7 @@ pub fn account(a: &Accounts, args: &[&str]) -> Result<String, String> {
             let mut out = format!("{:<24} {:<6} {:>3} {:>4}  {:<20} {:<6} admin\n", "name", "symbol", "age", "fawn", "spells", "ticket");
             for x in &l {
                 let fawn = x.fawn_days_left(now).map(|d| format!("{d}d")).unwrap_or_default();
-                out.push_str(&format!("{:<24} {:<6} {:>3} {:>4}  {:<20} {:<6} {}\n", x.name, x.symbol, x.age_at(now), fawn, x.spell_data, x.ticket, if x.admin { "yes" } else { "" }));
+                out.push_str(&format!("{:<24} {:<6} {:>3} {:>4}  {:<20} {:<6} {}\n", x.name, x.symbol, x.age_at(now), fawn, x.worn_set(), x.ticket, if x.admin { "yes" } else { "" }));
             }
             out.push_str(&format!("{} account(s)", l.len()));
             Ok(out)

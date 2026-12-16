@@ -26,6 +26,10 @@ Each play session:
    - A new account's deer is a fawn for 30 days, then an adult (`[accounts] fawn_days`, `0` = start as adults). The
      player decides when the account is made (the launcher's "Start as fawn (new accounts only)" checkbox, on by
      default). `account list` shows the days left; `account set <name> fawn <days|off>` changes them.
+   - Sets (the four spells a deer wears) are saved from the game, or chosen in Deermuda-Client-Launcher from a set
+     file on the player's PC (only four numbers reach the server). Only sets the game can draw are stored. Turn the
+     launcher's part off with `[accounts] custom_sets = false`. `account set <name> spells 30,30,40,0` sets one
+     (antlers, mask, pelt, shapeshift).
    - The server reads the login variable table from the game's `engine\network\Common\networkValues.cgr`
      (read-only; `[game] dir` if the game is installed elsewhere). Without it logins stay guests.
 3. Ctrl+C in the server window disconnects everyone cleanly.

@@ -165,7 +165,7 @@ fn main() {
         }
     }
     // on/off switches: true/false (also 1/0, on/off, yes/no)
-    for (var, slot) in [("DEERMUDA_CUSTOM_SYMBOLS", &mut cfg.accounts.custom_symbols)] {
+    for (var, slot) in [("DEERMUDA_CUSTOM_SYMBOLS", &mut cfg.accounts.custom_symbols), ("DEERMUDA_CUSTOM_SETS", &mut cfg.accounts.custom_sets)] {
         if let Ok(v) = std::env::var(var) {
             match deermuda::config::parse_switch(&v) {
                 Some(b) => *slot = b,
